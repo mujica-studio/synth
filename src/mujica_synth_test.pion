@@ -124,4 +124,29 @@ test "mujica-engine JSON IPC encodes commands and decodes ready/meter/midi/plugi
     }
     _ => debug_assert(false, "expected EngineMeter")
   }
+
+  // Wave 3 (v0.7.0): bypass, bounce_stems, export_video IPC
+  match encode_engine_cmd(10, Cmd::EngineSetSlotBypass(2, true)) {
+    Some(s) => debug_assert(s.contains("\"cmd\":\"set_slot_bypass\"") && s.contains("\"slot\":2") && s.contains("\"bypassed\":true"), "set_slot_bypass json")
+    None => debug_assert(false, "expected set_slot_bypass json")
+  }
+  let pjson = mujica_midi::encode_project_json(mujica_midi::demo_nocturne())
+  match encode_engine_cmd(11, Cmd::EngineBounceStems("/tmp/stems", pjson, 48000, true)) {
+    Some(s) => debug_assert(s.contains("\"cmd\":\"bounce_stems\"") && s.contains("\"include_master\":true") && s.contains("\"tracks\":["), "bounce_stems json")
+    None => debug_assert(false, "expected bounce_stems json")
+  }
+  match encode_engine_cmd(12, Cmd::EngineExportVideo("/tmp/perf.mp4", "obsidian", "1080p", "16:9", 60)) {
+    Some(s) => debug_assert(s.contains("\"cmd\":\"export_video\"") && s.contains("\"resolution\":\"1080p\"") && s.contains("\"fps\":60"), "export_video json")
+    None => debug_assert(false, "expected export_video json")
+  }
+  let stems_reply = "{\"event\":\"reply\",\"id\":11,\"ok\":true,\"data\":{\"output_dir\":\"/tmp/stems\",\"sample_rate\":48000,\"count\":3,\"total_bytes\":512000}}"
+  match parse_engine_event(stems_reply) {
+    Some(Ev::StatusInfo(msg)) => debug_assert(msg.contains("3 WAVs") && msg.contains("/tmp/stems"), "stems reply parsed")
+    _ => debug_assert(false, "expected StatusInfo for stems reply")
+  }
+  let vid_reply = "{\"event\":\"reply\",\"id\":12,\"ok\":true,\"data\":{\"path\":\"/tmp/perf.mp4\",\"mode\":\"mp4\",\"width\":1920,\"height\":1080,\"fps\":60}}"
+  match parse_engine_event(vid_reply) {
+    Some(Ev::StatusInfo(msg)) => debug_assert(msg.contains("mp4") && msg.contains("1920x1080"), "video reply parsed")
+    _ => debug_assert(false, "expected StatusInfo for video reply")
+  }
 }

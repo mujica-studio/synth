@@ -37,6 +37,10 @@ pub enum Cmd {
   EngineLoadSoundfont(Int, String, Int, Int)
   EngineLoadBuiltinPiano(Int)
   EngineBounceWav(String, Int)
+  // Wave 3 (v0.7.0): Multi-track VST bypass, 24-bit per-track Stems WAV, 1080p Performance Video
+  EngineSetSlotBypass(Int, Bool)
+  EngineBounceStems(String, String, Int, Bool)   // (output_dir, project_json, sample_rate, include_master)
+  EngineExportVideo(String, String, String, String, Int) // (output_path, theme, resolution, aspect, fps)
 }
 
 pub enum Ev {
@@ -147,6 +151,14 @@ pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
     Cmd::EngineLoadSoundfont(_, path, _, _) => emit(Ev::StatusInfo("Load SoundFont: \{path}"))
     Cmd::EngineLoadBuiltinPiano(slot) => emit(Ev::StatusInfo("Built-in piano on slot \{slot}"))
     Cmd::EngineBounceWav(path, sr) => emit(Ev::StatusInfo("Bounce 24-bit WAV (\{sr}Hz) -> \{path}"))
+    Cmd::EngineSetSlotBypass(slot, bypassed) => {
+      let state = if bypassed { "bypassed" } else { "active" }
+      emit(Ev::StatusInfo("Plugin slot \{slot} \{state}"))
+    }
+    Cmd::EngineBounceStems(dir, _, sr, _) => emit(Ev::StatusInfo("Stems 24-bit WAV (\{sr}Hz) -> \{dir}"))
+    Cmd::EngineExportVideo(path, theme, res, aspect, fps) => {
+      emit(Ev::StatusInfo("Performance Video (\{res} \{aspect} \{fps}fps · \{theme}) -> \{path}"))
+    }
   }
 }
 
