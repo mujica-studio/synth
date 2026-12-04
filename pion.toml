@@ -1,0 +1,8 @@
+[package]
+name = "mujica_synth"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+mujica_midi = { git = "https://github.com/mujica-studio/midi.git", tag = "v0.1.0" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "88db86685deae9fb81b4c89b091ff6f3623401fd", subdir = "packages/hostapi" }

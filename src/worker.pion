@@ -1,0 +1,79 @@
+// Cross-platform audio & MIDI export worker protocol for Mujica Studio.
+// Keeps audio synthesis dispatch and MIDI serialization off the render thread,
+// sharing one contract across Native, WebGL2 WASM, and deterministic tests.
+
+import "hostapi"
+import "mujica_midi"
+
+pub enum Cmd {
+  NoteOn(Int, Int)
+  NoteOff(Int)
+  Sustain(Bool)
+  AllNotesOff
+  ExportDemoMidi(Int, Int, Int)
+}
+
+pub enum Ev {
+  NoteTriggered(Int, Int)
+  MidiExported(Int, Int, String)
+}
+
+/// Format an audio command onto the structured `__MUJICA_AUDIO__:` wire protocol.
+pub fn format_audio_wire(cmd : Cmd) -> Option[String] {
+  match cmd {
+    Cmd::NoteOn(pitch, vel) => Some("__MUJICA_AUDIO__:ON:\{pitch}:\{vel}")
+    Cmd::NoteOff(pitch) => Some("__MUJICA_AUDIO__:OFF:\{pitch}")
+    Cmd::Sustain(down) => {
+      let flag = if down { 1 } else { 0 }
+      Some("__MUJICA_AUDIO__:SUSTAIN:\{flag}")
+    }
+    Cmd::AllNotesOff => Some("__MUJICA_AUDIO__:PANIC")
+    Cmd::ExportDemoMidi(_, _, _) => None
+  }
+}
+
+/// Deterministic zero-IO worker handler for ui::Tester and headless screenshots.
+pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+  match cmd {
+    Cmd::NoteOn(pitch, vel) => emit(Ev::NoteTriggered(pitch, vel))
+    Cmd::NoteOff(_pitch) => ()
+    Cmd::Sustain(_down) => ()
+    Cmd::AllNotesOff => ()
+    Cmd::ExportDemoMidi(demo_idx, bpm_x10, split_pitch) => {
+      let mut proj = mujica_midi::demo_by_index(demo_idx)
+      proj = mujica_midi::set_project_bpm(proj, bpm_x10.to_double() / 10.0)
+      proj = mujica_midi::set_project_split(proj, split_pitch)
+      let bytes = mujica_midi::encode_smf(proj)
+      let summary = "SMF Type 1 · \{bytes.length()} B · \{proj.notes.length()} notes"
+      emit(Ev::MidiExported(bytes.length(), proj.notes.length(), summary))
+    }
+  }
+}
+
+/// WebGL2 / WASM worker handler: emits structured tokens consumed by web/mujica_synth.mjs.
+pub fn handle_cmd_web(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+  match format_audio_wire(cmd) {
+    Some(wire) => hostapi::log(wire)
+    None => ()
+  }
+  match cmd {
+    Cmd::NoteOn(pitch, vel) => emit(Ev::NoteTriggered(pitch, vel))
+    Cmd::NoteOff(_) => ()
+    Cmd::Sustain(_) => ()
+    Cmd::AllNotesOff => ()
+    Cmd::ExportDemoMidi(demo_idx, bpm_x10, split_pitch) => {
+      let mut proj = mujica_midi::demo_by_index(demo_idx)
+      proj = mujica_midi::set_project_bpm(proj, bpm_x10.to_double() / 10.0)
+      proj = mujica_midi::set_project_split(proj, split_pitch)
+      let bytes = mujica_midi::encode_smf(proj)
+      hostapi::log("__MUJICA_MIDI_EXPORT__:\{proj.title}:\{bytes.length()}:\{proj.notes.length()}")
+      let summary = "Exported SMF · \{bytes.length()} B · \{proj.notes.length()} notes"
+      emit(Ev::MidiExported(bytes.length(), proj.notes.length(), summary))
+    }
+  }
+}
+
+/// Native background OS thread handler with explicit World capability.
+pub fn handle_cmd_native(_world : World, cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+  handle_cmd_pure(cmd, emit)
+}

@@ -1,0 +1,38 @@
+// Unit tests for mujica_synth wire formatting and deterministic command handling.
+
+test "audio wire protocol formats ON/OFF/SUSTAIN/PANIC cleanly" {
+  debug_assert(format_audio_wire(Cmd::NoteOn(60, 96)) == Some("__MUJICA_AUDIO__:ON:60:96"), "NoteOn wire")
+  debug_assert(format_audio_wire(Cmd::NoteOff(60)) == Some("__MUJICA_AUDIO__:OFF:60"), "NoteOff wire")
+  debug_assert(format_audio_wire(Cmd::Sustain(true)) == Some("__MUJICA_AUDIO__:SUSTAIN:1"), "Sustain on wire")
+  debug_assert(format_audio_wire(Cmd::Sustain(false)) == Some("__MUJICA_AUDIO__:SUSTAIN:0"), "Sustain off wire")
+  debug_assert(format_audio_wire(Cmd::AllNotesOff) == Some("__MUJICA_AUDIO__:PANIC"), "Panic wire")
+  debug_assert(format_audio_wire(Cmd::ExportDemoMidi(0, 1200, 60)) == None, "ExportDemoMidi has no audio wire")
+}
+
+test "handle_cmd_pure triggers notes and exports valid SMF payload" {
+  let mut got_pitch = 0
+  let mut got_vel = 0
+  handle_cmd_pure(Cmd::NoteOn(64, 108), fn(ev : Ev) -> Unit {
+    match ev {
+      Ev::NoteTriggered(p, v) => {
+        got_pitch = p
+        got_vel = v
+      }
+      _ => ()
+    }
+  })
+  debug_assert(got_pitch == 64 && got_vel == 108, "NoteOn emits NoteTriggered")
+
+  let mut exported_bytes = 0
+  let mut exported_notes = 0
+  handle_cmd_pure(Cmd::ExportDemoMidi(0, 760, 60), fn(ev : Ev) -> Unit {
+    match ev {
+      Ev::MidiExported(b, n, _) => {
+        exported_bytes = b
+        exported_notes = n
+      }
+      _ => ()
+    }
+  })
+  debug_assert(exported_bytes > 100 && exported_notes > 20, "ExportDemoMidi produces non-empty SMF bytes")
+}

@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.pion text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.mjs text eol=lf
+*.md text eol=lf
