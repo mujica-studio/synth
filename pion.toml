@@ -1,9 +1,9 @@
 [package]
 name = "mujica_synth"
-version = "0.3.0"
+version = "0.5.0"
 license = "MIT"
 
 [dependencies]
-mujica_midi = { git = "https://github.com/mujica-studio/midi.git", tag = "v0.2.0" }
+mujica_midi = { git = "https://github.com/mujica-studio/midi.git", tag = "v0.5.0" }
 json = { git = "https://github.com/AFK-surf/pion.git", rev = "8831d5dd9b127f54a093269c18d185ae8d88ff4c", subdir = "std/json" }
 hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "88db86685deae9fb81b4c89b091ff6f3623401fd", subdir = "packages/hostapi" }
