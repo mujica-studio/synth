@@ -10,7 +10,7 @@ pub enum Cmd {
   NoteOff(Int, Int)                // (channel, pitch)
   ControlChange(Int, Int, Int)     // (channel, controller, value)
   ProgramChange(Int, Int, Int)     // (channel, bank, program)
-  TrackVolume(Int, Int)            // (channel, volume_pct 0..150)
+  TrackVolume(Int, Int)            // (channel/slot, volume_pct 0..150)
   MasterVolume(Int)                // (volume_pct 0..150)
   MetronomeClick(Bool)             // (accent)
   AllNotesOff
@@ -21,6 +21,22 @@ pub enum Cmd {
   ExportMidiJson(String)           // Full .mujica JSON -> SMF Type 1
   ExportWavJson(String, Int)       // Full .mujica JSON + sample_rate -> 24-bit WAV
   ExportDemoMidi(Int, Int, Int)    // Legacy convenience (demo_idx, bpm_x10, split)
+  // Native Rust `mujica-engine` DAW bridge commands (v0.3.0)
+  EngineLoadProjectJson(String)
+  EnginePlay(Double)
+  EnginePause
+  EngineStop
+  EngineSeek(Double)
+  EngineSetLoop(Bool)
+  EngineSetInput(Int)
+  EngineScanPlugins
+  EngineLoadPlugin(Int, String)
+  EngineUnloadSlot(Int)
+  EngineOpenPluginEditor(Int)
+  EngineSavePluginState(Int, String)
+  EngineLoadSoundfont(Int, String, Int, Int)
+  EngineLoadBuiltinPiano(Int)
+  EngineBounceWav(String, Int)
 }
 
 pub enum Ev {
@@ -29,6 +45,11 @@ pub enum Ev {
   WavExported(Int, Int, String)    // (bytes, sample_rate, summary)
   SettingsSaved(String)
   StatusInfo(String)
+  // Native Rust `mujica-engine` telemetry events (v0.3.0)
+  EngineReady(String, Int, Bool, Array[EnginePluginInfo], Array[EngineSoundFontInfo], String)
+  EngineMeter(Bool, Double, Double, Double, Array[Double], Int, String)
+  EnginePluginLoaded(Int, String, String, Int)
+  EngineMidiIn(Int, Int)
 }
 
 /// Convert a mujica_midi::SynthEvent directly into a worker Cmd.
@@ -64,6 +85,7 @@ pub fn format_audio_wire(cmd : Cmd) -> Option[String] {
     Cmd::ExportMidiJson(_) => None
     Cmd::ExportWavJson(_, _) => None
     Cmd::ExportDemoMidi(_, _, _) => None
+    _ => None
   }
 }
 
@@ -110,6 +132,21 @@ pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
       let summary = "SMF Type 1 · \{bytes.length()} B · \{proj.notes.length()} notes"
       emit(Ev::MidiExported(bytes.length(), proj.notes.length(), summary))
     }
+    Cmd::EngineLoadProjectJson(_) => ()
+    Cmd::EnginePlay(_) => ()
+    Cmd::EnginePause => ()
+    Cmd::EngineStop => ()
+    Cmd::EngineSeek(_) => ()
+    Cmd::EngineSetLoop(_) => ()
+    Cmd::EngineSetInput(_) => ()
+    Cmd::EngineScanPlugins => emit(Ev::StatusInfo("Plugin scan requires native mujica-engine"))
+    Cmd::EngineLoadPlugin(_, path) => emit(Ev::StatusInfo("VST load queued: \{path}"))
+    Cmd::EngineUnloadSlot(slot) => emit(Ev::StatusInfo("Unloaded slot \{slot}"))
+    Cmd::EngineOpenPluginEditor(slot) => emit(Ev::StatusInfo("Open plugin editor on slot \{slot}"))
+    Cmd::EngineSavePluginState(_, path) => emit(Ev::StatusInfo("Save plugin state: \{path}"))
+    Cmd::EngineLoadSoundfont(_, path, _, _) => emit(Ev::StatusInfo("Load SoundFont: \{path}"))
+    Cmd::EngineLoadBuiltinPiano(slot) => emit(Ev::StatusInfo("Built-in piano on slot \{slot}"))
+    Cmd::EngineBounceWav(path, sr) => emit(Ev::StatusInfo("Bounce 24-bit WAV (\{sr}Hz) -> \{path}"))
   }
 }
 

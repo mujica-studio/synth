@@ -1,0 +1,404 @@
+// Line-delimited JSON IPC protocol codec for `mujica-studio/engine` (Rust DAW engine daemon).
+// Pure Pion (zero OS deps) so native `mujica_app` (using std/proc) and deterministic unit tests
+// share one strongly-typed protocol definition.
+
+import "json"
+import "mujica_midi"
+
+pub struct EnginePluginInfo {
+  pub name : String
+  pub path : String
+  pub format : String // "vst3" | "vst2"
+}
+
+pub struct EngineSoundFontInfo {
+  pub name : String
+  pub path : String
+}
+
+fn j_str(v : json::JsonValue) -> String {
+  match v {
+    json::JsonValue::JStr(s) => s
+    _ => ""
+  }
+}
+
+fn j_bool(v : json::JsonValue) -> Bool {
+  match v {
+    json::JsonValue::JBool(b) => b
+    _ => false
+  }
+}
+
+fn j_int(v : json::JsonValue) -> Int {
+  match v {
+    json::JsonValue::JInt(i) => i.to_int()
+    json::JsonValue::JFloat(f) => f.to_int()
+    _ => 0
+  }
+}
+
+fn j_num(v : json::JsonValue) -> Double {
+  match v {
+    json::JsonValue::JFloat(f) => f
+    json::JsonValue::JInt(i) => i.to_double()
+    _ => 0.0
+  }
+}
+
+fn obj_str(v : json::JsonValue, key : String, fallback : String) -> String {
+  match json::obj_get(v, key) {
+    Some(x) => {
+      let s = j_str(x)
+      if s == "" { fallback } else { s }
+    }
+    None => fallback
+  }
+}
+
+fn obj_bool(v : json::JsonValue, key : String) -> Bool {
+  match json::obj_get(v, key) {
+    Some(x) => j_bool(x)
+    None => false
+  }
+}
+
+fn obj_int(v : json::JsonValue, key : String) -> Int {
+  match json::obj_get(v, key) {
+    Some(x) => j_int(x)
+    None => 0
+  }
+}
+
+fn obj_num(v : json::JsonValue, key : String) -> Double {
+  match json::obj_get(v, key) {
+    Some(x) => j_num(x)
+    None => 0.0
+  }
+}
+
+fn parse_plugins_arr(v : json::JsonValue) -> Array[EnginePluginInfo] {
+  let out : Array[EnginePluginInfo] = []
+  match json::as_arr(v) {
+    Some(arr) => {
+      for item in arr {
+        let name = obj_str(item, "name", "")
+        let path = obj_str(item, "path", "")
+        let format = obj_str(item, "format", "vst3")
+        if name != "" {
+          out.push(EnginePluginInfo::{ name: name, path: path, format: format })
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn parse_soundfonts_arr(v : json::JsonValue) -> Array[EngineSoundFontInfo] {
+  let out : Array[EngineSoundFontInfo] = []
+  match json::as_arr(v) {
+    Some(arr) => {
+      for item in arr {
+        let name = obj_str(item, "name", "")
+        let path = obj_str(item, "path", "")
+        if name != "" {
+          out.push(EngineSoundFontInfo::{ name: name, path: path })
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn parse_slot_peaks(v : json::JsonValue) -> Array[Double] {
+  let out : Array[Double] = []
+  match json::as_arr(v) {
+    Some(arr) => {
+      for item in arr {
+        out.push(j_num(item))
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+/// Encode a `mujica_midi::Project` into a `mujica-engine` `load_timeline` JSON line.
+pub fn encode_project_timeline_cmd(id : Int, proj : mujica_midi::Project) -> String {
+  let note_vals : Array[json::JsonValue] = []
+  let mut max_end = 0.0
+  for n in proj.notes {
+    let start_s = mujica_midi::project_tick_to_secs(proj, n.start_tick)
+    let end_s = mujica_midi::project_tick_to_secs(proj, n.start_tick + n.duration_ticks)
+    if end_s > max_end {
+      max_end = end_s
+    }
+    let hand_str = match mujica_midi::note_hand(proj, n) {
+      mujica_midi::Hand::Left => "left"
+      mujica_midi::Hand::Right => "right"
+    }
+    note_vals.push(json::JsonValue::JObj([
+      json::field("key", json::JsonValue::JInt(n.pitch.to_int64())),
+      json::field("velocity", json::JsonValue::JInt(n.velocity.to_int64())),
+      json::field("channel", json::JsonValue::JInt(n.channel.to_int64())),
+      json::field("track", json::JsonValue::JInt(n.track.to_int64())),
+      json::field("track_id", json::JsonValue::JInt((n.track + 1).to_int64())),
+      json::field("hand", json::JsonValue::JStr(hand_str)),
+      json::field("start", json::JsonValue::JFloat(start_s)),
+      json::field("end", json::JsonValue::JFloat(end_s)),
+    ]))
+  }
+  let ctrl_vals : Array[json::JsonValue] = []
+  for c in proj.controls {
+    let t_s = mujica_midi::project_tick_to_secs(proj, c.tick)
+    if t_s > max_end {
+      max_end = t_s
+    }
+    ctrl_vals.push(json::JsonValue::JObj([
+      json::field("controller", json::JsonValue::JInt(c.controller.to_int64())),
+      json::field("value", json::JsonValue::JInt(c.value.to_int64())),
+      json::field("channel", json::JsonValue::JInt(c.channel.to_int64())),
+      json::field("track", json::JsonValue::JInt(c.track.to_int64())),
+      json::field("track_id", json::JsonValue::JInt((c.track + 1).to_int64())),
+      json::field("time", json::JsonValue::JFloat(t_s)),
+    ]))
+  }
+  json::stringify(json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JInt(id.to_int64())),
+    json::field("cmd", json::JsonValue::JStr("load_timeline")),
+    json::field("notes", json::JsonValue::JArr(note_vals)),
+    json::field("controls", json::JsonValue::JArr(ctrl_vals)),
+    json::field("duration", json::JsonValue::JFloat(max_end)),
+  ]))
+}
+
+/// Encode a `Cmd` into a single JSON line for `mujica-engine` stdin.
+pub fn encode_engine_cmd(id : Int, cmd : Cmd) -> Option[String] {
+  let id_f = json::field("id", json::JsonValue::JInt(id.to_int64()))
+  match cmd {
+    Cmd::NoteOn(_ch, pitch, vel) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("note_on")),
+      json::field("key", json::JsonValue::JInt(pitch.to_int64())),
+      json::field("velocity", json::JsonValue::JInt(vel.to_int64())),
+    ])))
+    Cmd::NoteOff(_ch, pitch) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("note_off")),
+      json::field("key", json::JsonValue::JInt(pitch.to_int64())),
+    ])))
+    Cmd::ControlChange(ch, cc, val_num) => {
+      if cc == 64 {
+        Some(json::stringify(json::JsonValue::JObj([
+          id_f,
+          json::field("cmd", json::JsonValue::JStr("sustain")),
+          json::field("value", json::JsonValue::JInt(val_num.to_int64())),
+        ])))
+      } else {
+        Some(json::stringify(json::JsonValue::JObj([
+          id_f,
+          json::field("cmd", json::JsonValue::JStr("control_change")),
+          json::field("slot", json::JsonValue::JInt(0L)),
+          json::field("channel", json::JsonValue::JInt(ch.to_int64())),
+          json::field("controller", json::JsonValue::JInt(cc.to_int64())),
+          json::field("value", json::JsonValue::JInt(val_num.to_int64())),
+        ])))
+      }
+    }
+    Cmd::ProgramChange(ch, bank, prog) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("program_change")),
+      json::field("slot", json::JsonValue::JInt(0L)),
+      json::field("channel", json::JsonValue::JInt(ch.to_int64())),
+      json::field("bank", json::JsonValue::JInt(bank.to_int64())),
+      json::field("program", json::JsonValue::JInt(prog.to_int64())),
+    ])))
+    Cmd::TrackVolume(slot, pct) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("set_slot_gain")),
+      json::field("slot", json::JsonValue::JInt(slot.to_int64())),
+      json::field("gain", json::JsonValue::JFloat(pct.to_double() / 100.0)),
+    ])))
+    Cmd::MasterVolume(pct) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("set_volume")),
+      json::field("volume", json::JsonValue::JFloat(pct.to_double() / 100.0)),
+    ])))
+    Cmd::AllNotesOff => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("all_notes_off")),
+    ])))
+    Cmd::EngineLoadProjectJson(proj_json) => {
+      match mujica_midi::decode_project_json(proj_json) {
+        Some(proj) => Some(encode_project_timeline_cmd(id, proj))
+        None => None
+      }
+    }
+    Cmd::EnginePlay(from_sec) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("play")),
+      json::field("from", json::JsonValue::JFloat(from_sec)),
+    ])))
+    Cmd::EnginePause => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("pause")),
+    ])))
+    Cmd::EngineStop => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("stop")),
+    ])))
+    Cmd::EngineSeek(sec) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("seek")),
+      json::field("sec", json::JsonValue::JFloat(sec)),
+    ])))
+    Cmd::EngineSetLoop(looping) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("set_loop")),
+      json::field("looping", json::JsonValue::JBool(looping)),
+    ])))
+    Cmd::EngineSetInput(track) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("set_input")),
+      json::field("track", json::JsonValue::JInt(track.to_int64())),
+    ])))
+    Cmd::EngineScanPlugins => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("scan_plugins")),
+    ])))
+    Cmd::EngineLoadPlugin(slot, path) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("load_plugin")),
+      json::field("slot", json::JsonValue::JInt(slot.to_int64())),
+      json::field("path", json::JsonValue::JStr(path)),
+    ])))
+    Cmd::EngineUnloadSlot(slot) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("unload_slot")),
+      json::field("slot", json::JsonValue::JInt(slot.to_int64())),
+    ])))
+    Cmd::EngineOpenPluginEditor(slot) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("open_plugin_editor")),
+      json::field("slot", json::JsonValue::JInt(slot.to_int64())),
+    ])))
+    Cmd::EngineSavePluginState(slot, path) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("save_plugin_state")),
+      json::field("slot", json::JsonValue::JInt(slot.to_int64())),
+      json::field("path", json::JsonValue::JStr(path)),
+    ])))
+    Cmd::EngineLoadSoundfont(slot, path, bank, prog) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("load_soundfont")),
+      json::field("slot", json::JsonValue::JInt(slot.to_int64())),
+      json::field("path", json::JsonValue::JStr(path)),
+      json::field("bank", json::JsonValue::JInt(bank.to_int64())),
+      json::field("program", json::JsonValue::JInt(prog.to_int64())),
+    ])))
+    Cmd::EngineLoadBuiltinPiano(slot) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("load_builtin_piano")),
+      json::field("slot", json::JsonValue::JInt(slot.to_int64())),
+    ])))
+    Cmd::EngineBounceWav(path, sr) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("bounce_wav")),
+      json::field("path", json::JsonValue::JStr(path)),
+      json::field("sample_rate", json::JsonValue::JInt(sr.to_int64())),
+    ])))
+    Cmd::RequestMidiDevices => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("list_midi_ports")),
+    ])))
+    Cmd::SelectMidiIn(name) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("connect_midi")),
+      json::field("name", json::JsonValue::JStr(name)),
+    ])))
+    _ => None
+  }
+}
+
+/// Parse one stdout JSON line from `mujica-engine` into a worker `Ev`.
+pub fn parse_engine_event(line : String) -> Option[Ev] {
+  match json::parse(line) {
+    Ok(v) => {
+      let ev_kind = obj_str(v, "event", "")
+      if ev_kind == "ready" {
+        let output = obj_str(v, "output", "Silent")
+        let sr = obj_int(v, "sample_rate")
+        let plugins = match json::obj_get(v, "plugins") {
+          Some(p) => parse_plugins_arr(p)
+          None => []
+        }
+        let soundfonts = match json::obj_get(v, "soundfonts") {
+          Some(s) => parse_soundfonts_arr(s)
+          None => []
+        }
+        let default_sf = obj_str(v, "default_soundfont", "")
+        Some(Ev::EngineReady(output, sr, true, plugins, soundfonts, default_sf))
+      } else if ev_kind == "meter" {
+        let playing = obj_bool(v, "playing")
+        let pos = obj_num(v, "position")
+        let dur = obj_num(v, "duration")
+        let peak = obj_num(v, "peak")
+        let slot_peaks = match json::obj_get(v, "slot_peaks") {
+          Some(sp) => parse_slot_peaks(sp)
+          None => []
+        }
+        let active_plugins = obj_int(v, "active_plugins")
+        let midi_port = obj_str(v, "midi_port", "")
+        Some(Ev::EngineMeter(playing, pos, dur, peak, slot_peaks, active_plugins, midi_port))
+      } else if ev_kind == "midi" {
+        let kind = obj_str(v, "kind", "")
+        if kind == "note_on" {
+          Some(Ev::EngineMidiIn(obj_int(v, "key"), obj_int(v, "velocity")))
+        } else if kind == "note_off" {
+          Some(Ev::EngineMidiIn(obj_int(v, "key"), 0))
+        } else if kind == "sustain" {
+          let sv = obj_int(v, "value")
+          Some(Ev::StatusInfo("Hardware Sustain CC64 = \{sv}"))
+        } else {
+          None
+        }
+      } else if ev_kind == "output_notice" {
+        Some(Ev::StatusInfo(obj_str(v, "message", "Audio device update")))
+      } else if ev_kind == "port_change" {
+        let kind = obj_str(v, "kind", "")
+        let port = obj_str(v, "port", "")
+        Some(Ev::StatusInfo("MIDI \{kind}: \{port}"))
+      } else if ev_kind == "reply" {
+        let ok = obj_bool(v, "ok")
+        if !ok {
+          let err = obj_str(v, "error", "engine error")
+          Some(Ev::StatusInfo("Engine error: \{err}"))
+        } else {
+          match json::obj_get(v, "data") {
+            Some(data) => {
+              let path = obj_str(data, "path", "")
+              let pid = obj_int(data, "pid")
+              let name = obj_str(data, "name", "")
+              let frames = obj_int(data, "frames")
+              if pid > 0 && name != "" {
+                let slot = obj_int(data, "slot")
+                Some(Ev::EnginePluginLoaded(slot, name, path, pid))
+              } else if frames > 0 && path != "" {
+                let sr = obj_int(data, "sample_rate")
+                Some(Ev::WavExported(frames * 6, sr, "24-bit WAV bounced: \{path}"))
+              } else {
+                None
+              }
+            }
+            None => None
+          }
+        }
+      } else {
+        None
+      }
+    }
+    Err(_) => None
+  }
+}

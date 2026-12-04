@@ -9,6 +9,13 @@ rev = "88db86685deae9fb81b4c89b091ff6f3623401fd"
 subdir = "packages/hostapi"
 
 [[package]]
+name = "json"
+git = "https://github.com/AFK-surf/pion.git"
+ref = "rev:8831d5dd9b127f54a093269c18d185ae8d88ff4c"
+rev = "8831d5dd9b127f54a093269c18d185ae8d88ff4c"
+subdir = "std/json"
+
+[[package]]
 name = "mujica_midi"
 git = "https://github.com/mujica-studio/midi.git"
 ref = "tag:v0.2.0"
