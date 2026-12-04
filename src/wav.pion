@@ -1,0 +1,221 @@
+// Pure-Pion offline 24-bit stereo WAV renderer for Mujica Studio projects.
+// Renders multi-track GM projects respecting piecewise Tempo Maps, mute/solo,
+// track volumes, stereo keyboard panning, and CC 64 sustain pedal resonance.
+
+import "mujica_midi"
+
+let two_pi : Double = 6.283185307179586
+
+fn midi_to_hz(pitch : Int) -> Double {
+  440.0 * (2.0).pow((pitch - 69).to_double() / 12.0)
+}
+
+fn push_u16_le(sb : StringBuilder, v : Int) -> Unit {
+  sb.write_byte((v & 0xFF).to_byte())
+  sb.write_byte(((v >> 8) & 0xFF).to_byte())
+}
+
+fn push_u32_le(sb : StringBuilder, v : Int) -> Unit {
+  sb.write_byte((v & 0xFF).to_byte())
+  sb.write_byte(((v >> 8) & 0xFF).to_byte())
+  sb.write_byte(((v >> 16) & 0xFF).to_byte())
+  sb.write_byte(((v >> 24) & 0xFF).to_byte())
+}
+
+fn push_i24_le(sb : StringBuilder, sample : Double) -> Unit {
+  // Soft-clip limiter before 24-bit quantization
+  let limited = if sample > 0.99 {
+    0.99
+  } else if sample < -0.99 {
+    -0.99
+  } else {
+    sample
+  }
+  let mut iv = (limited * 8388607.0).round().to_int()
+  if iv > 8388607 { iv = 8388607 }
+  if iv < -8388608 { iv = -8388608 }
+  let u = if iv < 0 { iv + 16777216 } else { iv }
+  sb.write_byte((u & 0xFF).to_byte())
+  sb.write_byte(((u >> 8) & 0xFF).to_byte())
+  sb.write_byte(((u >> 16) & 0xFF).to_byte())
+}
+
+fn write_ascii(sb : StringBuilder, s : String) -> Unit {
+  let mut i = 0
+  while i < s.length() {
+    sb.write_byte((s[i] & 0xFF).to_byte())
+    i += 1
+  }
+}
+
+/// Encode stereo floating-point buffers [-1.0, 1.0] into a 24-bit PCM RIFF WAVE file.
+pub fn encode_wav_24bit_stereo(
+  left : Array[Double],
+  right : Array[Double],
+  sample_rate : Int,
+) -> Bytes {
+  let frames = if left.length() < right.length() { left.length() } else { right.length() }
+  let sr = if sample_rate < 8000 { 48000 } else { sample_rate }
+  let num_channels = 2
+  let bits_per_sample = 24
+  let block_align = num_channels * (bits_per_sample / 8) // 6 bytes/frame
+  let byte_rate = sr * block_align
+  let data_bytes = frames * block_align
+  let riff_size = 36 + data_bytes
+
+  let sb = StringBuilder::new()
+  write_ascii(sb, "RIFF")
+  push_u32_le(sb, riff_size)
+  write_ascii(sb, "WAVE")
+  write_ascii(sb, "fmt ")
+  push_u32_le(sb, 16)
+  push_u16_le(sb, 1) // PCM
+  push_u16_le(sb, num_channels)
+  push_u32_le(sb, sr)
+  push_u32_le(sb, byte_rate)
+  push_u16_le(sb, block_align)
+  push_u16_le(sb, bits_per_sample)
+  write_ascii(sb, "data")
+  push_u32_le(sb, data_bytes)
+
+  let mut i = 0
+  while i < frames {
+    push_i24_le(sb, left[i])
+    push_i24_le(sb, right[i])
+    i += 1
+  }
+  sb.to_bytes()
+}
+
+/// Determine how long a note rings out, extending when CC 64 sustain pedal is depressed at release.
+fn effective_release_secs(proj : mujica_midi::Project, end_tick : Int, end_secs : Double) -> Double {
+  let mut sus_end = end_secs
+  if mujica_midi::is_sustain_at(proj, end_tick) {
+    // Find next sustain-off event after end_tick
+    let mut next_off_tick = end_tick + proj.ppq * 4
+    let mut found = false
+    let mut i = 0
+    while i < proj.controls.length() {
+      let c = proj.controls[i]
+      if c.controller == mujica_midi::cc_sustain && c.tick > end_tick && c.value < 64 {
+        if !found || c.tick < next_off_tick {
+          next_off_tick = c.tick
+          found = true
+        }
+      }
+      i += 1
+    }
+    let s = mujica_midi::project_tick_to_secs(proj, next_off_tick)
+    if s > sus_end { sus_end = s }
+  }
+  sus_end
+}
+
+/// Render an entire Project offline to 24-bit stereo WAV Bytes (default 48 kHz).
+pub fn render_project_wav(
+  proj : mujica_midi::Project,
+  sample_rate~ : Int = 48000,
+  tail_secs~ : Double = 1.6,
+  max_secs~ : Double = 180.0,
+) -> Bytes {
+  let sr = if sample_rate < 8000 { 48000 } else { sample_rate }
+  let raw_dur = mujica_midi::project_duration_secs(proj) + (if tail_secs < 0.2 { 0.2 } else { tail_secs })
+  let dur = if raw_dur > max_secs { max_secs } else if raw_dur < 0.5 { 0.5 } else { raw_dur }
+  let total_frames = (dur * sr.to_double()).round().to_int()
+  let left : Array[Double] = []
+  let right : Array[Double] = []
+  let mut i = 0
+  while i < total_frames {
+    left.push(0.0)
+    right.push(0.0)
+    i += 1
+  }
+
+  let inv_sr = 1.0 / sr.to_double()
+  let mut ni = 0
+  while ni < proj.notes.length() {
+    let n = proj.notes[ni]
+    if mujica_midi::is_track_audible(proj, n.track) {
+      let tr_vol = match mujica_midi::find_track(proj, n.track) {
+        Some(tr) => tr.volume
+        None => 1.0
+      }
+      let tr_prog = match mujica_midi::find_track(proj, n.track) {
+        Some(tr) => tr.program
+        None => 0
+      }
+      let fam = mujica_midi::gm_family_index(tr_prog)
+      let start_s = mujica_midi::project_tick_to_secs(proj, n.start_tick)
+      let end_tick = n.start_tick + n.duration_ticks
+      let raw_end_s = mujica_midi::project_tick_to_secs(proj, end_tick)
+      let hold_end_s = effective_release_secs(proj, end_tick, raw_end_s)
+      let rel_time = if fam == 5 || fam == 6 || fam == 11 { 0.45 } else { 0.28 }
+      let stop_s = hold_end_s + rel_time
+
+      let f0 = (start_s * sr.to_double()).floor().to_int()
+      let f_rel = (hold_end_s * sr.to_double()).floor().to_int()
+      let mut f1 = (stop_s * sr.to_double()).ceil().to_int()
+      if f1 > total_frames { f1 = total_frames }
+
+      if f0 >= 0 && f0 < total_frames && f1 > f0 {
+        let freq = midi_to_hz(n.pitch)
+        let vel_norm = mujica_midi::clamp_f(n.velocity.to_double() / 127.0, 0.08, 1.0)
+        let pitch_scale = mujica_midi::clamp_f(1.12 - (n.pitch - 21).to_double() / 120.0, 0.42, 1.12)
+        let amp = 0.16 * vel_norm * vel_norm * pitch_scale * tr_vol
+        let pan = mujica_midi::clamp_f(((n.pitch - 60).to_double() / 44.0) * 0.55, -0.55, 0.55)
+        let gain_l = amp * (0.7071 - pan * 0.45)
+        let gain_r = amp * (0.7071 + pan * 0.45)
+
+        // Family-specific harmonic timbre + attack/decay shaping
+        let attack_s = if fam == 5 || fam == 6 || fam == 11 { 0.06 } else { 0.006 }
+        let decay_rate = if fam == 2 || fam == 5 || fam == 6 || fam == 11 {
+          0.35
+        } else {
+          0.55 + (n.pitch - 21).to_double() * 0.012
+        }
+        let h2_amt = if fam == 2 { 0.42 } else if fam == 5 || fam == 6 { 0.34 } else { 0.28 * vel_norm }
+        let h3_amt = if fam == 2 { 0.22 } else if fam == 0 { 0.14 * vel_norm } else { 0.18 * vel_norm }
+
+        let w1 = two_pi * freq
+        let w2 = two_pi * freq * 2.0012
+        let w3 = two_pi * freq * 3.0025
+
+        let mut f = f0
+        while f < f1 {
+          let dt = (f - f0).to_double() * inv_sr
+          let atk = if dt < attack_s { dt / attack_s } else { 1.0 }
+          let dec = (-dt * decay_rate).exp()
+          let rel = if f > f_rel {
+            let rdt = (f - f_rel).to_double() * inv_sr
+            let r = 1.0 - rdt / rel_time
+            if r < 0.0 { 0.0 } else { r * r }
+          } else {
+            1.0
+          }
+          let env = atk * dec * rel
+          let h_fade = (-dt * 2.6).exp()
+          let sig = (w1 * dt).sin() +
+            h2_amt * h_fade * (w2 * dt).sin() +
+            h3_amt * h_fade * h_fade * (w3 * dt).sin()
+          let sample = sig * env
+          left[f] = left[f] + sample * gain_l
+          right[f] = right[f] + sample * gain_r
+          f += 1
+        }
+      }
+    }
+    ni += 1
+  }
+
+  // Soft-knee saturation pass for clean studio loudness
+  i = 0
+  while i < total_frames {
+    let l = left[i]
+    let r = right[i]
+    left[i] = l / (1.0 + l.abs() * 0.35)
+    right[i] = r / (1.0 + r.abs() * 0.35)
+    i += 1
+  }
+
+  encode_wav_24bit_stereo(left, right, sr)
+}

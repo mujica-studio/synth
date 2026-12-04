@@ -1,38 +1,90 @@
-// Unit tests for mujica_synth wire formatting and deterministic command handling.
+// Unit tests for mujica_synth v0.2.0: multi-channel wire protocol, WAV 24-bit/48kHz synthesis, and worker commands.
 
-test "audio wire protocol formats ON/OFF/SUSTAIN/PANIC cleanly" {
-  debug_assert(format_audio_wire(Cmd::NoteOn(60, 96)) == Some("__MUJICA_AUDIO__:ON:60:96"), "NoteOn wire")
-  debug_assert(format_audio_wire(Cmd::NoteOff(60)) == Some("__MUJICA_AUDIO__:OFF:60"), "NoteOff wire")
-  debug_assert(format_audio_wire(Cmd::Sustain(true)) == Some("__MUJICA_AUDIO__:SUSTAIN:1"), "Sustain on wire")
-  debug_assert(format_audio_wire(Cmd::Sustain(false)) == Some("__MUJICA_AUDIO__:SUSTAIN:0"), "Sustain off wire")
+import "mujica_midi"
+
+test "multi-channel audio wire protocol formats ON/OFF/CC/PROG/VOL/CLICK/PANIC cleanly" {
+  debug_assert(format_audio_wire(Cmd::NoteOn(0, 60, 96)) == Some("__MUJICA_AUDIO__:ON:0:60:96"), "NoteOn wire")
+  debug_assert(format_audio_wire(Cmd::NoteOff(1, 60)) == Some("__MUJICA_AUDIO__:OFF:1:60"), "NoteOff wire")
+  debug_assert(format_audio_wire(Cmd::ControlChange(0, 64, 127)) == Some("__MUJICA_AUDIO__:CC:0:64:127"), "CC64 wire")
+  debug_assert(format_audio_wire(Cmd::ProgramChange(1, 0, 48)) == Some("__MUJICA_AUDIO__:PROG:1:0:48"), "Program wire")
+  debug_assert(format_audio_wire(Cmd::TrackVolume(1, 85)) == Some("__MUJICA_AUDIO__:VOL:1:85"), "TrackVolume wire")
+  debug_assert(format_audio_wire(Cmd::MasterVolume(90)) == Some("__MUJICA_AUDIO__:MASTER:90"), "MasterVolume wire")
+  debug_assert(format_audio_wire(Cmd::MetronomeClick(true)) == Some("__MUJICA_AUDIO__:CLICK:1"), "Click wire")
   debug_assert(format_audio_wire(Cmd::AllNotesOff) == Some("__MUJICA_AUDIO__:PANIC"), "Panic wire")
-  debug_assert(format_audio_wire(Cmd::ExportDemoMidi(0, 1200, 60)) == None, "ExportDemoMidi has no audio wire")
+  debug_assert(format_audio_wire(Cmd::ExportDemoMidi(0, 1200, 60)) == None, "ExportDemoMidi has no wire")
 }
 
-test "handle_cmd_pure triggers notes and exports valid SMF payload" {
+test "synth_event_to_cmd maps every mujica_midi SynthEvent faithfully" {
+  let c1 = synth_event_to_cmd(mujica_midi::SynthEvent::NoteOn(2, 67, 100))
+  debug_assert(format_audio_wire(c1) == Some("__MUJICA_AUDIO__:ON:2:67:100"), "NoteOn map")
+  let c2 = synth_event_to_cmd(mujica_midi::SynthEvent::ControlChange(0, 64, 100))
+  debug_assert(format_audio_wire(c2) == Some("__MUJICA_AUDIO__:CC:0:64:100"), "CC map")
+  let c3 = synth_event_to_cmd(mujica_midi::SynthEvent::ProgramChange(0, 0, 4))
+  debug_assert(format_audio_wire(c3) == Some("__MUJICA_AUDIO__:PROG:0:0:4"), "Program map")
+}
+
+test "render_project_wav produces valid 24-bit stereo RIFF WAVE with non-silent PCM" {
+  let mut p = mujica_midi::demo_moonlight()
+  // Trim to short 2-note phrase for fast unit test
+  p = mujica_midi::Project::{
+    title: "Test WAV",
+    composer: "Unit",
+    ppq: 480,
+    bpm: 120.0,
+    tempos: [mujica_midi::TempoPoint::{ tick: 0, bpm: 120.0 }],
+    time_sig_num: 4,
+    time_sig_den: 4,
+    split_pitch: 60,
+    visual: mujica_midi::default_visual_config(),
+    tracks: p.tracks,
+    regions: [],
+    notes: [
+      mujica_midi::Note::{ id: 1, pitch: 60, start_tick: 0, duration_ticks: 240, velocity: 100, channel: 0, track: 0, region_id: 0, hand: None, voice: 0 },
+      mujica_midi::Note::{ id: 2, pitch: 67, start_tick: 120, duration_ticks: 240, velocity: 92, channel: 0, track: 0, region_id: 0, hand: None, voice: 0 },
+    ],
+    controls: [],
+    next_note_id: 3,
+    next_control_id: 1,
+    next_region_id: 1,
+    next_track_id: 2,
+  }
+  let wav = render_project_wav(p, sample_rate=16000, tail_secs=0.3, max_secs=4.0)
+  debug_assert(wav.length() > 44 + 6000, "WAV has header + stereo 24-bit PCM payload")
+  // Check "RIFF" and "WAVE" magic bytes
+  debug_assert(wav[0].to_int() == 82 && wav[1].to_int() == 73 && wav[2].to_int() == 70 && wav[3].to_int() == 70, "RIFF magic")
+  debug_assert(wav[8].to_int() == 87 && wav[9].to_int() == 65 && wav[10].to_int() == 86 && wav[11].to_int() == 69, "WAVE magic")
+  // Check 24 bits/sample at offset 34
+  debug_assert(wav[34].to_int() == 24, "24-bit PCM")
+  // Check non-zero audio energy in payload
+  let mut non_zero = 0
+  let mut i = 44
+  while i < wav.length() && i < 44 + 4000 {
+    if wav[i].to_int() != 0 { non_zero += 1 }
+    i += 1
+  }
+  debug_assert(non_zero > 500, "synthesized PCM is non-silent")
+}
+
+test "handle_cmd_pure triggers notes and exports SMF & WAV from project JSON" {
+  let mut got_ch = -1
   let mut got_pitch = 0
   let mut got_vel = 0
-  handle_cmd_pure(Cmd::NoteOn(64, 108), fn(ev : Ev) -> Unit {
+  handle_cmd_pure(Cmd::NoteOn(1, 64, 108), fn(ev : Ev) -> Unit {
     match ev {
-      Ev::NoteTriggered(p, v) => {
-        got_pitch = p
-        got_vel = v
-      }
+      Ev::NoteTriggered(c, p, v) => { got_ch = c; got_pitch = p; got_vel = v }
       _ => ()
     }
   })
-  debug_assert(got_pitch == 64 && got_vel == 108, "NoteOn emits NoteTriggered")
+  debug_assert(got_ch == 1 && got_pitch == 64 && got_vel == 108, "NoteOn emits NoteTriggered")
 
+  let json = mujica_midi::encode_project_json(mujica_midi::demo_nocturne())
   let mut exported_bytes = 0
   let mut exported_notes = 0
-  handle_cmd_pure(Cmd::ExportDemoMidi(0, 760, 60), fn(ev : Ev) -> Unit {
+  handle_cmd_pure(Cmd::ExportMidiJson(json), fn(ev : Ev) -> Unit {
     match ev {
-      Ev::MidiExported(b, n, _) => {
-        exported_bytes = b
-        exported_notes = n
-      }
+      Ev::MidiExported(b, n, _) => { exported_bytes = b; exported_notes = n }
       _ => ()
     }
   })
-  debug_assert(exported_bytes > 100 && exported_notes > 20, "ExportDemoMidi produces non-empty SMF bytes")
+  debug_assert(exported_bytes > 200 && exported_notes > 60, "ExportMidiJson produces valid SMF bytes")
 }

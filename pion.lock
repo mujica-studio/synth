@@ -11,6 +11,6 @@ subdir = "packages/hostapi"
 [[package]]
 name = "mujica_midi"
 git = "https://github.com/mujica-studio/midi.git"
-ref = "tag:v0.1.0"
-rev = "ae1c9c3e76f2c3f2baa0294f6973c4143c9a33d1"
+ref = "tag:v0.2.0"
+rev = "07c76498077a368cc6884647e4c7d710d419680e"
 subdir = ""

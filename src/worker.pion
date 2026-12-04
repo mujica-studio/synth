@@ -1,33 +1,68 @@
-// Cross-platform audio & MIDI export worker protocol for Mujica Studio.
-// Keeps audio synthesis dispatch and MIDI serialization off the render thread,
+// Cross-platform multi-channel GM audio, WebMIDI, SF2, and offline export worker protocol.
+// Keeps audio synthesis dispatch, SMF/WAV export, and settings persistence off the render thread,
 // sharing one contract across Native, WebGL2 WASM, and deterministic tests.
 
 import "hostapi"
 import "mujica_midi"
 
 pub enum Cmd {
-  NoteOn(Int, Int)
-  NoteOff(Int)
-  Sustain(Bool)
+  NoteOn(Int, Int, Int)            // (channel, pitch, velocity)
+  NoteOff(Int, Int)                // (channel, pitch)
+  ControlChange(Int, Int, Int)     // (channel, controller, value)
+  ProgramChange(Int, Int, Int)     // (channel, bank, program)
+  TrackVolume(Int, Int)            // (channel, volume_pct 0..150)
+  MasterVolume(Int)                // (volume_pct 0..150)
+  MetronomeClick(Bool)             // (accent)
   AllNotesOff
-  ExportDemoMidi(Int, Int, Int)
+  SaveSettings(String)             // JSON StudioSettings payload
+  RequestMidiDevices
+  SelectMidiIn(String)
+  SelectMidiOut(String)
+  ExportMidiJson(String)           // Full .mujica JSON -> SMF Type 1
+  ExportWavJson(String, Int)       // Full .mujica JSON + sample_rate -> 24-bit WAV
+  ExportDemoMidi(Int, Int, Int)    // Legacy convenience (demo_idx, bpm_x10, split)
 }
 
 pub enum Ev {
-  NoteTriggered(Int, Int)
-  MidiExported(Int, Int, String)
+  NoteTriggered(Int, Int, Int)     // (channel, pitch, velocity)
+  MidiExported(Int, Int, String)   // (bytes, note_count, summary)
+  WavExported(Int, Int, String)    // (bytes, sample_rate, summary)
+  SettingsSaved(String)
+  StatusInfo(String)
 }
 
-/// Format an audio command onto the structured `__MUJICA_AUDIO__:` wire protocol.
+/// Convert a mujica_midi::SynthEvent directly into a worker Cmd.
+pub fn synth_event_to_cmd(ev : mujica_midi::SynthEvent) -> Cmd {
+  match ev {
+    mujica_midi::SynthEvent::NoteOn(ch, p, v) => Cmd::NoteOn(ch, p, v)
+    mujica_midi::SynthEvent::NoteOff(ch, p) => Cmd::NoteOff(ch, p)
+    mujica_midi::SynthEvent::ControlChange(ch, cc, v) => Cmd::ControlChange(ch, cc, v)
+    mujica_midi::SynthEvent::ProgramChange(ch, bank, prog) => Cmd::ProgramChange(ch, bank, prog)
+    mujica_midi::SynthEvent::TrackVolume(ch, vol) => Cmd::TrackVolume(ch, (vol * 100.0).round().to_int())
+    mujica_midi::SynthEvent::AllOff => Cmd::AllNotesOff
+  }
+}
+
+/// Format a command onto the structured `__MUJICA_AUDIO__:` / `__MUJICA_BRIDGE__:` wire protocol.
 pub fn format_audio_wire(cmd : Cmd) -> Option[String] {
   match cmd {
-    Cmd::NoteOn(pitch, vel) => Some("__MUJICA_AUDIO__:ON:\{pitch}:\{vel}")
-    Cmd::NoteOff(pitch) => Some("__MUJICA_AUDIO__:OFF:\{pitch}")
-    Cmd::Sustain(down) => {
-      let flag = if down { 1 } else { 0 }
-      Some("__MUJICA_AUDIO__:SUSTAIN:\{flag}")
+    Cmd::NoteOn(ch, pitch, vel) => Some("__MUJICA_AUDIO__:ON:\{ch}:\{pitch}:\{vel}")
+    Cmd::NoteOff(ch, pitch) => Some("__MUJICA_AUDIO__:OFF:\{ch}:\{pitch}")
+    Cmd::ControlChange(ch, cc, val_num) => Some("__MUJICA_AUDIO__:CC:\{ch}:\{cc}:\{val_num}")
+    Cmd::ProgramChange(ch, bank, prog) => Some("__MUJICA_AUDIO__:PROG:\{ch}:\{bank}:\{prog}")
+    Cmd::TrackVolume(ch, pct) => Some("__MUJICA_AUDIO__:VOL:\{ch}:\{pct}")
+    Cmd::MasterVolume(pct) => Some("__MUJICA_AUDIO__:MASTER:\{pct}")
+    Cmd::MetronomeClick(accent) => {
+      let a = if accent { 1 } else { 0 }
+      Some("__MUJICA_AUDIO__:CLICK:\{a}")
     }
     Cmd::AllNotesOff => Some("__MUJICA_AUDIO__:PANIC")
+    Cmd::SaveSettings(json) => Some("__MUJICA_SETTINGS_SAVE__:\{json}")
+    Cmd::RequestMidiDevices => Some("__MUJICA_MIDI_CTL__:REFRESH")
+    Cmd::SelectMidiIn(name) => Some("__MUJICA_MIDI_CTL__:IN:\{name}")
+    Cmd::SelectMidiOut(name) => Some("__MUJICA_MIDI_CTL__:OUT:\{name}")
+    Cmd::ExportMidiJson(_) => None
+    Cmd::ExportWavJson(_, _) => None
     Cmd::ExportDemoMidi(_, _, _) => None
   }
 }
@@ -35,10 +70,38 @@ pub fn format_audio_wire(cmd : Cmd) -> Option[String] {
 /// Deterministic zero-IO worker handler for ui::Tester and headless screenshots.
 pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
   match cmd {
-    Cmd::NoteOn(pitch, vel) => emit(Ev::NoteTriggered(pitch, vel))
-    Cmd::NoteOff(_pitch) => ()
-    Cmd::Sustain(_down) => ()
+    Cmd::NoteOn(ch, pitch, vel) => emit(Ev::NoteTriggered(ch, pitch, vel))
+    Cmd::NoteOff(_, _) => ()
+    Cmd::ControlChange(_, _, _) => ()
+    Cmd::ProgramChange(_, _, _) => ()
+    Cmd::TrackVolume(_, _) => ()
+    Cmd::MasterVolume(_) => ()
+    Cmd::MetronomeClick(_) => ()
     Cmd::AllNotesOff => ()
+    Cmd::SaveSettings(json) => emit(Ev::SettingsSaved(json))
+    Cmd::RequestMidiDevices => emit(Ev::StatusInfo("MIDI devices scanned"))
+    Cmd::SelectMidiIn(name) => emit(Ev::StatusInfo("MIDI In: \{name}"))
+    Cmd::SelectMidiOut(name) => emit(Ev::StatusInfo("MIDI Out: \{name}"))
+    Cmd::ExportMidiJson(json) => {
+      match mujica_midi::decode_project_json(json) {
+        Some(proj) => {
+          let bytes = mujica_midi::encode_smf_bytes(proj)
+          let summary = "SMF Type 1 · \{bytes.length()} B · \{proj.notes.length()} notes"
+          emit(Ev::MidiExported(bytes.length(), proj.notes.length(), summary))
+        }
+        None => emit(Ev::StatusInfo("SMF export failed: invalid project"))
+      }
+    }
+    Cmd::ExportWavJson(json, sr) => {
+      match mujica_midi::decode_project_json(json) {
+        Some(proj) => {
+          let wav = render_project_wav(proj, sample_rate=sr, tail_secs=1.2, max_secs=90.0)
+          let summary = "WAV 24-bit \{sr}Hz · \{wav.length()} B"
+          emit(Ev::WavExported(wav.length(), sr, summary))
+        }
+        None => emit(Ev::StatusInfo("WAV export failed: invalid project"))
+      }
+    }
     Cmd::ExportDemoMidi(demo_idx, bpm_x10, split_pitch) => {
       let mut proj = mujica_midi::demo_by_index(demo_idx)
       proj = mujica_midi::set_project_bpm(proj, bpm_x10.to_double() / 10.0)
@@ -50,27 +113,13 @@ pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
   }
 }
 
-/// WebGL2 / WASM worker handler: emits structured tokens consumed by web/mujica_synth.mjs.
+/// WebGL2 / WASM worker handler: emits structured wire tokens consumed by web/mujica_synth.mjs.
 pub fn handle_cmd_web(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
   match format_audio_wire(cmd) {
     Some(wire) => hostapi::log(wire)
     None => ()
   }
-  match cmd {
-    Cmd::NoteOn(pitch, vel) => emit(Ev::NoteTriggered(pitch, vel))
-    Cmd::NoteOff(_) => ()
-    Cmd::Sustain(_) => ()
-    Cmd::AllNotesOff => ()
-    Cmd::ExportDemoMidi(demo_idx, bpm_x10, split_pitch) => {
-      let mut proj = mujica_midi::demo_by_index(demo_idx)
-      proj = mujica_midi::set_project_bpm(proj, bpm_x10.to_double() / 10.0)
-      proj = mujica_midi::set_project_split(proj, split_pitch)
-      let bytes = mujica_midi::encode_smf(proj)
-      hostapi::log("__MUJICA_MIDI_EXPORT__:\{proj.title}:\{bytes.length()}:\{proj.notes.length()}")
-      let summary = "Exported SMF · \{bytes.length()} B · \{proj.notes.length()} notes"
-      emit(Ev::MidiExported(bytes.length(), proj.notes.length(), summary))
-    }
-  }
+  handle_cmd_pure(cmd, emit)
 }
 
 /// Native background OS thread handler with explicit World capability.
