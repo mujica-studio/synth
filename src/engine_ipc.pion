@@ -326,11 +326,11 @@ pub fn encode_engine_cmd(id : Int, cmd : Cmd) -> Option[String] {
         Some(proj) => {
           for tr in proj.tracks {
             track_vals.push(json::JsonValue::JObj([
-              json::field("track_idx", json::JsonValue::JInt(tr.id.to_int64())),
+              json::field("track_index", json::JsonValue::JInt(tr.id.to_int64())),
               json::field("name", json::JsonValue::JStr(tr.name)),
               json::field("bank", json::JsonValue::JInt(tr.bank.to_int64())),
               json::field("program", json::JsonValue::JInt(tr.program.to_int64())),
-              json::field("volume", json::JsonValue::JFloat(tr.volume)),
+              json::field("gain", json::JsonValue::JFloat(tr.volume)),
             ]))
           }
         }
@@ -339,7 +339,7 @@ pub fn encode_engine_cmd(id : Int, cmd : Cmd) -> Option[String] {
       Some(json::stringify(json::JsonValue::JObj([
         id_f,
         json::field("cmd", json::JsonValue::JStr("bounce_stems")),
-        json::field("output_dir", json::JsonValue::JStr(output_dir)),
+        json::field("dir", json::JsonValue::JStr(output_dir)),
         json::field("sample_rate", json::JsonValue::JInt(sr.to_int64())),
         json::field("include_master", json::JsonValue::JBool(include_master)),
         json::field("tracks", json::JsonValue::JArr(track_vals)),
@@ -427,15 +427,15 @@ pub fn parse_engine_event(line : String) -> Option[Ev] {
               let pid = obj_int(data, "pid")
               let name = obj_str(data, "name", "")
               let frames = obj_int(data, "frames")
-              let out_dir = obj_str(data, "output_dir", "")
+              let out_dir = obj_str(data, "dir", "")
               let stems_count = obj_int(data, "count")
               let vmode = obj_str(data, "mode", "")
               if pid > 0 && name != "" {
                 let slot = obj_int(data, "slot")
                 Some(Ev::EnginePluginLoaded(slot, name, path, pid))
               } else if out_dir != "" && stems_count > 0 {
-                let total_b = obj_int(data, "total_bytes")
-                Some(Ev::StatusInfo("Stems exported (\{stems_count} WAVs, \{total_b} B) -> \{out_dir}"))
+                let sr = obj_int(data, "sample_rate")
+                Some(Ev::StatusInfo("Stems exported (\{stems_count} WAVs @ \{sr}Hz) -> \{out_dir}"))
               } else if vmode != "" && path != "" {
                 let vw = obj_int(data, "width")
                 let vh = obj_int(data, "height")
