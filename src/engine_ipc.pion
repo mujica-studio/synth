@@ -226,6 +226,11 @@ pub fn encode_engine_cmd(id : Int, cmd : Cmd) -> Option[String] {
       json::field("cmd", json::JsonValue::JStr("set_volume")),
       json::field("volume", json::JsonValue::JFloat(pct.to_double() / 100.0)),
     ])))
+    Cmd::MetronomeClick(accent) => Some(json::stringify(json::JsonValue::JObj([
+      id_f,
+      json::field("cmd", json::JsonValue::JStr("metronome_click")),
+      json::field("accent", json::JsonValue::JBool(accent)),
+    ])))
     Cmd::AllNotesOff => Some(json::stringify(json::JsonValue::JObj([
       id_f,
       json::field("cmd", json::JsonValue::JStr("all_notes_off")),

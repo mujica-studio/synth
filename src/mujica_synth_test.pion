@@ -21,6 +21,9 @@ test "synth_event_to_cmd maps every mujica_midi SynthEvent faithfully" {
   debug_assert(format_audio_wire(c2) == Some("__MUJICA_AUDIO__:CC:0:64:100"), "CC map")
   let c3 = synth_event_to_cmd(mujica_midi::SynthEvent::ProgramChange(0, 0, 4))
   debug_assert(format_audio_wire(c3) == Some("__MUJICA_AUDIO__:PROG:0:0:4"), "Program map")
+  debug_assert(format_audio_wire(Cmd::MetronomeClick(true)) == Some("__MUJICA_AUDIO__:CLICK:1"), "Metronome downbeat click wire")
+  let click_json = encode_engine_cmd(7, Cmd::MetronomeClick(true))
+  debug_assert(click_json != None, "Native metronome_click IPC encodes")
 }
 
 test "render_project_wav produces valid 24-bit stereo RIFF WAVE with non-silent PCM" {
@@ -43,10 +46,12 @@ test "render_project_wav produces valid 24-bit stereo RIFF WAVE with non-silent 
       mujica_midi::Note::{ id: 2, pitch: 67, start_tick: 120, duration_ticks: 240, velocity: 92, channel: 0, track: 0, region_id: 0, hand: None, voice: 0 },
     ],
     controls: [],
+    markers: [],
     next_note_id: 3,
     next_control_id: 1,
     next_region_id: 1,
     next_track_id: 2,
+    next_marker_id: 1,
   }
   let wav = render_project_wav(p, sample_rate=16000, tail_secs=0.3, max_secs=4.0)
   debug_assert(wav.length() > 44 + 6000, "WAV has header + stereo 24-bit PCM payload")
