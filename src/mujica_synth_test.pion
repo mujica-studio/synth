@@ -150,3 +150,174 @@ test "mujica-engine JSON IPC encodes commands and decodes ready/meter/midi/plugi
     _ => debug_assert(false, "expected StatusInfo for video reply")
   }
 }
+
+fn push_ascii_pad(sb : StringBuilder, s : String, width : Int) -> Unit {
+  let mut i = 0
+  while i < width {
+    if i < s.length() {
+      sb.write_byte((s[i] & 0xFF).to_byte())
+    } else {
+      sb.write_byte((0).to_byte())
+    }
+    i += 1
+  }
+}
+
+fn build_mini_sf2() -> Bytes {
+  // Build a minimal valid SoundFont2 with a 128-sample looped 440 Hz sine wave
+  let smpl_count = 128
+  let smpl_bytes = smpl_count * 2
+
+  let sdta = StringBuilder::new()
+  write_ascii(sdta, "sdta")
+  write_ascii(sdta, "smpl")
+  push_u32_le(sdta, smpl_bytes)
+  let mut i = 0
+  while i < smpl_count {
+    let s = ((two_pi * i.to_double() / 32.0).sin() * 20000.0).round().to_int()
+    let u = if s < 0 { s + 65536 } else { s }
+    push_u16_le(sdta, u)
+    i += 1
+  }
+  let sdta_b = sdta.to_bytes()
+
+  let pdta = StringBuilder::new()
+  write_ascii(pdta, "pdta")
+
+  // phdr: 1 preset (bank 0, prog 0, bag 0..1) + EOP sentinel (bag 1)
+  write_ascii(pdta, "phdr")
+  push_u32_le(pdta, 38 * 2)
+  push_ascii_pad(pdta, "Mini Grand", 20)
+  push_u16_le(pdta, 0) // prog
+  push_u16_le(pdta, 0) // bank
+  push_u16_le(pdta, 0) // bag
+  push_u32_le(pdta, 0); push_u32_le(pdta, 0); push_u32_le(pdta, 0)
+  push_ascii_pad(pdta, "EOP", 20)
+  push_u16_le(pdta, 0); push_u16_le(pdta, 0); push_u16_le(pdta, 1)
+  push_u32_le(pdta, 0); push_u32_le(pdta, 0); push_u32_le(pdta, 0)
+
+  // pbag: 2 entries (gen 0..1)
+  write_ascii(pdta, "pbag")
+  push_u32_le(pdta, 8)
+  push_u16_le(pdta, 0); push_u16_le(pdta, 0)
+  push_u16_le(pdta, 1); push_u16_le(pdta, 0)
+
+  // pgen: op 41 (instrument = 0)
+  write_ascii(pdta, "pgen")
+  push_u32_le(pdta, 4)
+  push_u16_le(pdta, 41); push_u16_le(pdta, 0)
+
+  // inst: 1 instrument (bag 0..1) + EOI sentinel (bag 1)
+  write_ascii(pdta, "inst")
+  push_u32_le(pdta, 22 * 2)
+  push_ascii_pad(pdta, "PianoInst", 20)
+  push_u16_le(pdta, 0)
+  push_ascii_pad(pdta, "EOI", 20)
+  push_u16_le(pdta, 1)
+
+  // ibag: 2 entries (gen 0..2)
+  write_ascii(pdta, "ibag")
+  push_u32_le(pdta, 8)
+  push_u16_le(pdta, 0); push_u16_le(pdta, 0)
+  push_u16_le(pdta, 2); push_u16_le(pdta, 0)
+
+  // igen: op 54 (loopMode=1), op 53 (sampleID=0)
+  write_ascii(pdta, "igen")
+  push_u32_le(pdta, 8)
+  push_u16_le(pdta, 54); push_u16_le(pdta, 1)
+  push_u16_le(pdta, 53); push_u16_le(pdta, 0)
+
+  // shdr: 1 sample + EOS sentinel (46 bytes each)
+  write_ascii(pdta, "shdr")
+  push_u32_le(pdta, 46 * 2)
+  push_ascii_pad(pdta, "SineA4", 20)
+  push_u32_le(pdta, 0)          // start
+  push_u32_le(pdta, smpl_count) // end
+  push_u32_le(pdta, 0)          // loop_start
+  push_u32_le(pdta, 64)         // loop_end
+  push_u32_le(pdta, 44100)      // sample_rate
+  pdta.write_byte((69).to_byte()) // orig pitch A4
+  pdta.write_byte((0).to_byte())  // pitch corr
+  push_u16_le(pdta, 0)            // sample link
+  push_u16_le(pdta, 1)            // mono
+  push_ascii_pad(pdta, "EOS", 20)
+  push_u32_le(pdta, 0); push_u32_le(pdta, 0); push_u32_le(pdta, 0); push_u32_le(pdta, 0)
+  push_u32_le(pdta, 0); pdta.write_byte((0).to_byte()); pdta.write_byte((0).to_byte())
+  push_u16_le(pdta, 0); push_u16_le(pdta, 0)
+
+  let pdta_b = pdta.to_bytes()
+
+  let riff = StringBuilder::new()
+  write_ascii(riff, "RIFF")
+  push_u32_le(riff, 4 + 8 + sdta_b.length() + 8 + pdta_b.length())
+  write_ascii(riff, "sfbk")
+  write_ascii(riff, "LIST")
+  push_u32_le(riff, sdta_b.length())
+  i = 0
+  while i < sdta_b.length() { riff.write_byte(sdta_b[i]); i += 1 }
+  write_ascii(riff, "LIST")
+  push_u32_le(riff, pdta_b.length())
+  i = 0
+  while i < pdta_b.length() { riff.write_byte(pdta_b[i]); i += 1 }
+  riff.to_bytes()
+}
+
+test "parse_sf2 and RealtimeSynth render SF2 looped sample with stereo acoustic reverb" {
+  let sf2_bytes = build_mini_sf2()
+  match parse_sf2(sf2_bytes) {
+    Some(bank) => {
+      debug_assert(bank.samples.length() == 1, "1 sample parsed")
+      debug_assert(bank.presets.length() == 1, "1 preset parsed")
+      debug_assert(bank.presets[0].name == "Mini Grand", "preset name")
+      debug_assert(bank.presets[0].zones.length() == 1, "1 flattened zone")
+      debug_assert(sf2_find_preset(bank, 0, 0) == 0, "find exact preset")
+    }
+    None => debug_assert(false, "expected valid SF2 parse")
+  }
+
+  let synth = RealtimeSynth::new(48000.0)
+  let n_presets = synth.load_sf2(sf2_bytes)
+  debug_assert(n_presets == 1, "load_sf2 returned 1 preset")
+  synth.note_on(0, 69, 108)
+  let act1 = synth.render(128)
+  debug_assert(act1 == 1, "1 active SF2 voice")
+  debug_assert(synth.peak_level() > 0.02, "non-silent SF2 PCM output")
+  // Release and render until finished
+  synth.note_off(0, 69)
+  let mut b = 0
+  while b < 200 {
+    let _ = synth.render(128)
+    b += 1
+  }
+  debug_assert(synth.active_voices() == 0, "voice finishes release cleanly")
+}
+
+test "RealtimeSynth GM fallback, CC64 sustain pedal, click, and 80-note voice stealing" {
+  let synth = RealtimeSynth::new(48000.0)
+  // Sustain pedal holds released note until CC64=0
+  synth.control_change(0, 64, 127)
+  synth.note_on(0, 60, 100)
+  synth.note_off(0, 60)
+  let act_sus = synth.render(128)
+  debug_assert(act_sus == 1 && synth.peak_level() > 0.01, "sustained note stays active")
+
+  // Percussion channel 9 + metronome click
+  synth.note_on(9, 36, 110)
+  synth.play_click(true)
+  let act_multi = synth.render(128)
+  debug_assert(act_multi >= 2 && synth.peak_level() > 0.05, "multi-channel + click renders")
+
+  // Voice stealing stress test: trigger 80 notes (> 64 pool)
+  let mut p = 24
+  while p < 104 {
+    synth.note_on(0, p, 90)
+    p += 1
+  }
+  let act_cap = synth.render(128)
+  debug_assert(act_cap <= 65 && synth.peak_level() <= 0.99, "voice pool capped & soft-limited")
+
+  // Panic silences everything
+  synth.all_notes_off()
+  let act_zero = synth.render(128)
+  debug_assert(act_zero == 0 && synth.peak_level() < 0.0001, "all_notes_off silences cleanly")
+}

@@ -1,0 +1,1471 @@
+// Pure-Pion real-time 16-channel polyphonic SoundFont2 + GM synthesizer engine.
+// Designed for zero heap allocations inside `render(frames)` so it runs deterministically
+// inside a browser WebAssembly AudioWorklet (128-sample blocks) as well as native targets.
+
+import "mujica_midi"
+
+let rt_two_pi : Double = 6.283185307179586
+let max_voices : Int = 64
+let max_block_frames : Int = 1024
+let sine_tbl_size : Int = 2048
+let sine_tbl_mask : Int = 2047
+let i16_scale : Double = 0.000030517578125 // exact 1.0 / 32768.0
+
+fn rt_clamp(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn rt_max(a : Double, b : Double) -> Double {
+  if a > b { a } else { b }
+}
+
+fn rt_midi_to_hz(pitch : Int) -> Double {
+  440.0 * (2.0).pow((pitch - 69).to_double() / 12.0)
+}
+
+struct ChannelState {
+  mut bank : Int
+  mut program : Int
+  mut volume : Double      // CC 7 (0..1)
+  mut expression : Double  // CC 11 (0..1)
+  mut pan : Double         // CC 10 (-1..1)
+  mut reverb : Double      // CC 91 (0..1)
+  mut sustain : Bool       // CC 64 >= 64
+  mut track_vol : Double   // Mixer track slider (0..1.5)
+  mut preset_idx : Int     // Cached SF2 preset index (-1 = unresolved)
+}
+
+fn new_channel_state(ch : Int) -> ChannelState {
+  ChannelState::{
+    bank: if ch == 9 { 128 } else { 0 },
+    program: 0,
+    volume: 100.0 / 127.0,
+    expression: 1.0,
+    pan: 0.0,
+    reverb: 0.24,
+    sustain: false,
+    track_vol: 1.0,
+    preset_idx: -1,
+  }
+}
+
+struct Voice {
+  mut active : Bool
+  mut is_sf2 : Bool
+  mut channel : Int
+  mut pitch : Int
+  mut age : Int
+  mut held : Bool
+  mut sustained : Bool
+  // SF2 sampler state
+  mut pos : Double
+  mut step : Double
+  mut sample_end : Int
+  mut loop_start : Int
+  mut loop_end : Int
+  mut loop_mode : Int
+  // GM wavetable fallback oscillator state
+  mut ph1 : Double
+  mut ph2 : Double
+  mut ph3 : Double
+  mut inc1 : Double
+  mut inc2 : Double
+  mut inc3 : Double
+  mut h2_amt : Double
+  mut h3_amt : Double
+  mut harm_env : Double
+  mut harm_mul : Double
+  mut noise_amt : Double
+  mut noise_env : Double
+  mut noise_mul : Double
+  mut pitch_mul : Double
+  // 5-stage AHDSR envelope (0=idle, 1=atk, 2=hold, 3=dec, 4=sus, 5=rel)
+  mut env_stage : Int
+  mut env : Double
+  mut atk_inc : Double
+  mut hold_left : Int
+  mut dec_mul : Double
+  mut sus_level : Double
+  mut rel_mul : Double
+  // Per-voice 1-pole low-pass filter
+  mut lpf_z : Double
+  mut lpf_alpha : Double
+  // Mixing
+  mut base_gain : Double
+  mut zone_pan : Double
+  mut gain_l : Double
+  mut gain_r : Double
+  mut zone_rev : Double
+  mut rev_send : Double
+}
+
+fn empty_voice() -> Voice {
+  Voice::{
+    active: false,
+    is_sf2: false,
+    channel: 0,
+    pitch: 60,
+    age: 0,
+    held: false,
+    sustained: false,
+    pos: 0.0,
+    step: 1.0,
+    sample_end: 0,
+    loop_start: 0,
+    loop_end: 0,
+    loop_mode: 0,
+    ph1: 0.0,
+    ph2: 0.0,
+    ph3: 0.0,
+    inc1: 0.0,
+    inc2: 0.0,
+    inc3: 0.0,
+    h2_amt: 0.0,
+    h3_amt: 0.0,
+    harm_env: 1.0,
+    harm_mul: 1.0,
+    noise_amt: 0.0,
+    noise_env: 0.0,
+    noise_mul: 0.99,
+    pitch_mul: 1.0,
+    env_stage: 0,
+    env: 0.0,
+    atk_inc: 0.01,
+    hold_left: 0,
+    dec_mul: 0.999,
+    sus_level: 0.5,
+    rel_mul: 0.999,
+    lpf_z: 0.0,
+    lpf_alpha: 1.0,
+    base_gain: 0.0,
+    zone_pan: 0.0,
+    gain_l: 0.0,
+    gain_r: 0.0,
+    zone_rev: 0.0,
+    rev_send: 0.24,
+  }
+}
+
+struct CombFilter {
+  buf : Array[Double]
+  len : Int
+  mut idx : Int
+  mut lp : Double
+}
+
+fn new_comb(len : Int) -> CombFilter {
+  let n = if len < 32 { 32 } else { len }
+  let buf : Array[Double] = []
+  let mut i = 0
+  while i < n {
+    buf.push(0.0)
+    i += 1
+  }
+  CombFilter::{ buf, len: n, idx: 0, lp: 0.0 }
+}
+
+struct AllpassFilter {
+  buf : Array[Double]
+  len : Int
+  mut idx : Int
+}
+
+fn new_allpass(len : Int) -> AllpassFilter {
+  let n = if len < 16 { 16 } else { len }
+  let buf : Array[Double] = []
+  let mut i = 0
+  while i < n {
+    buf.push(0.0)
+    i += 1
+  }
+  AllpassFilter::{ buf, len: n, idx: 0 }
+}
+
+struct StereoReverb {
+  er_buf_l : Array[Double]
+  er_buf_r : Array[Double]
+  er_len : Int
+  mut er_idx : Int
+  er_taps_l : Array[Int]
+  er_taps_r : Array[Int]
+  combs_l : Array[CombFilter]
+  combs_r : Array[CombFilter]
+  aps_l : Array[AllpassFilter]
+  aps_r : Array[AllpassFilter]
+  mut feedback : Double
+  mut damp : Double
+  mut wet : Double
+  mut er_wet : Double
+  mut tail_samples : Int
+}
+
+fn new_stereo_reverb(sr : Double) -> StereoReverb {
+  let scale = sr / 44100.0
+  let er_len = (1800.0 * scale).round().to_int()
+  let er_len_safe = if er_len < 512 { 512 } else { er_len }
+  let er_buf_l : Array[Double] = []
+  let er_buf_r : Array[Double] = []
+  let mut i = 0
+  while i < er_len_safe {
+    er_buf_l.push(0.0)
+    er_buf_r.push(0.0)
+    i += 1
+  }
+  let er_taps_l : Array[Int] = [
+    (317.0 * scale).round().to_int(),
+    (697.0 * scale).round().to_int(),
+    (1063.0 * scale).round().to_int(),
+  ]
+  let er_taps_r : Array[Int] = [
+    (499.0 * scale).round().to_int(),
+    (853.0 * scale).round().to_int(),
+    (1307.0 * scale).round().to_int(),
+  ]
+  let cl : Array[CombFilter] = [
+    new_comb((1116.0 * scale).round().to_int()),
+    new_comb((1277.0 * scale).round().to_int()),
+    new_comb((1422.0 * scale).round().to_int()),
+    new_comb((1557.0 * scale).round().to_int()),
+  ]
+  let cr : Array[CombFilter] = [
+    new_comb((1139.0 * scale).round().to_int()),
+    new_comb((1300.0 * scale).round().to_int()),
+    new_comb((1445.0 * scale).round().to_int()),
+    new_comb((1580.0 * scale).round().to_int()),
+  ]
+  let al : Array[AllpassFilter] = [
+    new_allpass((556.0 * scale).round().to_int()),
+    new_allpass((441.0 * scale).round().to_int()),
+  ]
+  let ar : Array[AllpassFilter] = [
+    new_allpass((579.0 * scale).round().to_int()),
+    new_allpass((464.0 * scale).round().to_int()),
+  ]
+  StereoReverb::{
+    er_buf_l,
+    er_buf_r,
+    er_len: er_len_safe,
+    er_idx: 0,
+    er_taps_l,
+    er_taps_r,
+    combs_l: cl,
+    combs_r: cr,
+    aps_l: al,
+    aps_r: ar,
+    feedback: 0.82,
+    damp: 0.30,
+    wet: 0.24,
+    er_wet: 0.16,
+    tail_samples: 0,
+  }
+}
+
+fn clear_reverb(rev : StereoReverb) -> Unit {
+  let mut i = 0
+  while i < rev.er_len {
+    rev.er_buf_l[i] = 0.0
+    rev.er_buf_r[i] = 0.0
+    i += 1
+  }
+  rev.er_idx = 0
+  let mut k = 0
+  while k < rev.combs_l.length() {
+    let cl = rev.combs_l[k]
+    let cr = rev.combs_r[k]
+    i = 0
+    while i < cl.len { cl.buf[i] = 0.0; i += 1 }
+    i = 0
+    while i < cr.len { cr.buf[i] = 0.0; i += 1 }
+    cl.lp = 0.0
+    cr.lp = 0.0
+    k += 1
+  }
+  k = 0
+  while k < rev.aps_l.length() {
+    let al = rev.aps_l[k]
+    let ar = rev.aps_r[k]
+    i = 0
+    while i < al.len { al.buf[i] = 0.0; i += 1 }
+    i = 0
+    while i < ar.len { ar.buf[i] = 0.0; i += 1 }
+    k += 1
+  }
+  rev.tail_samples = 0
+}
+
+/// Real-time 16-channel polyphonic SoundFont2 + GM synthesizer.
+pub struct RealtimeSynth {
+  pub sample_rate : Double
+  inv_sr : Double
+  channels : Array[ChannelState]
+  voices : Array[Voice]
+  sine_tbl : Array[Double]
+  reverb : StereoReverb
+  pub out_l : Array[Double]
+  pub out_r : Array[Double]
+  rev_l : Array[Double]
+  rev_r : Array[Double]
+  mut sf2 : Option[Sf2Bank]
+  mut master_gain : Double
+  mut age_counter : Int
+  mut rng_state : Int
+  // Acoustic warmth low-shelf state + master meter
+  mut body_lp_l : Double
+  mut body_lp_r : Double
+  body_alpha : Double
+  mut active_count : Int
+  mut peak : Double
+  // Dedicated metronome click voice
+  mut click_active : Bool
+  mut click_phase : Double
+  mut click_freq : Double
+  mut click_freq_mul : Double
+  mut click_env : Double
+  mut click_env_mul : Double
+  mut click_gain : Double
+}
+
+/// Create a new real-time synthesizer with all DSP buffers pre-allocated.
+pub fn RealtimeSynth::new(sample_rate : Double) -> RealtimeSynth {
+  let sr = if sample_rate < 8000.0 || sample_rate > 192000.0 { 48000.0 } else { sample_rate }
+  let channels : Array[ChannelState] = []
+  let mut i = 0
+  while i < 16 {
+    channels.push(new_channel_state(i))
+    i += 1
+  }
+
+  let voices : Array[Voice] = []
+  i = 0
+  while i < max_voices {
+    voices.push(empty_voice())
+    i += 1
+  }
+
+  let sine_tbl : Array[Double] = []
+  i = 0
+  while i < sine_tbl_size {
+    sine_tbl.push((rt_two_pi * i.to_double() / sine_tbl_size.to_double()).sin())
+    i += 1
+  }
+
+  let out_l : Array[Double] = []
+  let out_r : Array[Double] = []
+  let rev_l : Array[Double] = []
+  let rev_r : Array[Double] = []
+  i = 0
+  while i < max_block_frames {
+    out_l.push(0.0)
+    out_r.push(0.0)
+    rev_l.push(0.0)
+    rev_r.push(0.0)
+    i += 1
+  }
+
+  RealtimeSynth::{
+    sample_rate: sr,
+    inv_sr: 1.0 / sr,
+    channels,
+    voices,
+    sine_tbl,
+    reverb: new_stereo_reverb(sr),
+    out_l,
+    out_r,
+    rev_l,
+    rev_r,
+    sf2: None,
+    master_gain: 0.90,
+    age_counter: 0,
+    rng_state: 0x13579BDF,
+    body_lp_l: 0.0,
+    body_lp_r: 0.0,
+    body_alpha: rt_clamp(1.0 - (-rt_two_pi * 190.0 / sr).exp(), 0.002, 0.25),
+    active_count: 0,
+    peak: 0.0,
+    click_active: false,
+    click_phase: 0.0,
+    click_freq: 1000.0,
+    click_freq_mul: 0.999,
+    click_env: 0.0,
+    click_env_mul: 0.99,
+    click_gain: 0.0,
+  }
+}
+
+/// Load a SoundFont2 (.sf2) binary bank. Returns the number of parsed presets (0 on error).
+pub fn RealtimeSynth::load_sf2(self : RealtimeSynth, data : Bytes) -> Int {
+  match parse_sf2(data) {
+    Some(bank) => {
+      // Stop any active SF2 voices referencing an older sample buffer
+      self.all_notes_off()
+      let count = bank.presets.length()
+      self.sf2 = Some(bank)
+      let mut ch = 0
+      while ch < 16 {
+        let c = self.channels[ch]
+        c.preset_idx = sf2_find_preset(bank, c.bank, c.program)
+        ch += 1
+      }
+      count
+    }
+    None => 0
+  }
+}
+
+pub fn RealtimeSynth::sf2_preset_count(self : RealtimeSynth) -> Int {
+  match self.sf2 {
+    Some(bank) => bank.presets.length()
+    None => 0
+  }
+}
+
+pub fn RealtimeSynth::active_voices(self : RealtimeSynth) -> Int {
+  self.active_count
+}
+
+pub fn RealtimeSynth::peak_level(self : RealtimeSynth) -> Double {
+  self.peak
+}
+
+fn RealtimeSynth::update_voice_mix(self : RealtimeSynth, v : Voice) -> Unit {
+  let c = self.channels[v.channel]
+  let ch_gain = c.volume * c.expression * c.track_vol
+  let total = v.base_gain * ch_gain
+  let pan = rt_clamp(v.zone_pan + c.pan, -1.0, 1.0)
+  // Constant-power pan approximation
+  let ang = (pan + 1.0) * 0.7853981633974483 // 0..pi/2
+  v.gain_l = total * ang.cos()
+  v.gain_r = total * ang.sin()
+  let rev = c.reverb + v.zone_rev * 0.5 + (if c.sustain && v.channel != 9 { 0.14 } else { 0.0 })
+  v.rev_send = rt_clamp(rev, 0.0, 1.0)
+}
+
+fn RealtimeSynth::refresh_channel_voices(self : RealtimeSynth, ch : Int) -> Unit {
+  let mut i = 0
+  while i < max_voices {
+    let v = self.voices[i]
+    if v.active && v.channel == ch {
+      self.update_voice_mix(v)
+    }
+    i += 1
+  }
+}
+
+fn RealtimeSynth::alloc_voice_slot(self : RealtimeSynth) -> Int {
+  // 1. Prefer an inactive voice slot
+  let mut i = 0
+  while i < max_voices {
+    if !self.voices[i].active {
+      return i
+    }
+    i += 1
+  }
+  // 2. Steal the quietest releasing voice
+  let mut best_rel = -1
+  let mut best_rel_env = 1000.0
+  i = 0
+  while i < max_voices {
+    let v = self.voices[i]
+    if v.env_stage == 5 && v.env < best_rel_env {
+      best_rel_env = v.env
+      best_rel = i
+    }
+    i += 1
+  }
+  if best_rel >= 0 {
+    return best_rel
+  }
+  // 3. Steal the oldest voice
+  let mut oldest = 0
+  let mut oldest_age = self.voices[0].age
+  i = 1
+  while i < max_voices {
+    if self.voices[i].age < oldest_age {
+      oldest_age = self.voices[i].age
+      oldest = i
+    }
+    i += 1
+  }
+  oldest
+}
+
+fn RealtimeSynth::trigger_sf2_zone(
+  self : RealtimeSynth,
+  bank : Sf2Bank,
+  z : Sf2Zone,
+  ch : Int,
+  pitch : Int,
+  vel : Int,
+) -> Unit {
+  if z.sample_idx < 0 || z.sample_idx >= bank.samples.length() {
+    return
+  }
+  let smp = bank.samples[z.sample_idx]
+  if z.sample_end <= z.sample_start + 1 {
+    return
+  }
+
+  let slot = self.alloc_voice_slot()
+  let v = self.voices[slot]
+  self.age_counter += 1
+
+  let root = if z.root_key >= 0 && z.root_key <= 127 { z.root_key } else { smp.original_pitch }
+  let semitones = (pitch - root + z.coarse_tune).to_double() +
+    (z.fine_tune + smp.pitch_correction).to_double() / 100.0
+  let rate = (smp.sample_rate.to_double() * self.inv_sr) * (2.0).pow(semitones / 12.0)
+
+  let vel_norm = rt_clamp(vel.to_double() / 127.0, 0.04, 1.0)
+  // SF2 attenuation uses 0.4 * centibels (FluidSynth / SoundFont 2.01 practical standard: 10^(-cB / 500))
+  let atten_gain = (10.0).pow(-z.attenuation / 500.0)
+  let base_gain = vel_norm * vel_norm * atten_gain * 0.95
+
+  let atk_samples = rt_max(z.attack_s * self.sample_rate, 1.0)
+  let hold_samples = (z.hold_s * self.sample_rate).round().to_int()
+  let dec_samples = rt_max(z.decay_s * self.sample_rate, 8.0)
+  let rel_samples = rt_max(z.release_s * self.sample_rate, 48.0)
+
+  // Exponential decay/release multipliers: reach -60 dB (0.001) across decay/release duration
+  let dec_mul = (-6.907755278982137 / dec_samples).exp()
+  let rel_mul = (-6.907755278982137 / rel_samples).exp()
+
+  // Velocity-modulated acoustic hammer brightness filter:
+  // Even single-velocity SF2 piano samples gain warm felt pp -> bright sparkling ff dynamics.
+  let c_prog = self.channels[ch].program
+  let is_piano_ch = ch != 9 && self.channels[ch].bank != 128 && c_prog <= 7
+  let mut fc = z.filter_hz
+  if is_piano_ch {
+    let vel_fc = 1150.0 + vel_norm * vel_norm * 15500.0
+    fc = if fc < vel_fc { fc } else { vel_fc }
+  } else if fc < 18000.0 {
+    fc = rt_clamp(fc * (0.45 + 0.85 * vel_norm), 120.0, 18500.0)
+  } else if vel_norm < 0.72 {
+    fc = 4200.0 + vel_norm * 19000.0
+  }
+  let lpf_alpha = if fc >= 18000.0 {
+    1.0
+  } else {
+    rt_clamp(1.0 - (-rt_two_pi * fc * self.inv_sr).exp(), 0.005, 1.0)
+  }
+
+  let has_valid_loop = (z.loop_mode == 1 || z.loop_mode == 3) &&
+    z.loop_end > z.loop_start + 8 &&
+    z.loop_end <= z.sample_end
+
+  v.active = true
+  v.is_sf2 = true
+  v.channel = ch
+  v.pitch = pitch
+  v.age = self.age_counter
+  v.held = true
+  v.sustained = false
+  v.pos = z.sample_start.to_double()
+  v.step = rt_clamp(rate, 0.05, 16.0)
+  v.sample_end = z.sample_end
+  v.loop_start = z.loop_start
+  v.loop_end = z.loop_end
+  v.loop_mode = if has_valid_loop { z.loop_mode } else { 0 }
+
+  v.env_stage = 1
+  v.env = 0.0
+  v.atk_inc = 1.0 / atk_samples
+  v.hold_left = if hold_samples > 0 { hold_samples } else { 0 }
+  v.dec_mul = dec_mul
+  v.sus_level = rt_clamp(z.sustain_level, 0.0005, 1.0)
+  v.rel_mul = rel_mul
+
+  v.lpf_z = 0.0
+  v.lpf_alpha = lpf_alpha
+  v.base_gain = base_gain
+  // Combine SF2 zone pan with gentle acoustic stereo spread if zone pan is centered
+  v.zone_pan = if z.pan.abs() > 0.02 {
+    z.pan
+  } else {
+    rt_clamp(((pitch - 60).to_double() / 44.0) * 0.35, -0.35, 0.35)
+  }
+  v.zone_rev = z.reverb_send
+  self.update_voice_mix(v)
+}
+
+fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : Int, vel : Int) -> Unit {
+  let c = self.channels[ch]
+  let slot = self.alloc_voice_slot()
+  let v = self.voices[slot]
+  self.age_counter += 1
+
+  let vel_norm = rt_clamp(vel.to_double() / 127.0, 0.05, 1.0)
+  let is_drum = ch == 9 || c.bank == 128
+  let fam = if is_drum { -1 } else { mujica_midi::gm_family_index(c.program) }
+
+  let mut freq = rt_midi_to_hz(pitch)
+  let mut atk_s = 0.004
+  let mut dec_s = 2.4
+  let mut sus_lvl = 0.16
+  let mut rel_s = 0.30
+  let mut h2 = 0.30 * vel_norm
+  let mut h3 = 0.14 * vel_norm
+  let mut r2 = 2.0012
+  let mut r3 = 3.0025
+  let mut harm_tau = 0.45
+  let mut noise_amt = 0.0
+  let mut noise_tau = 0.025
+  let mut pitch_mul = 1.0
+  let mut lpf_hz = 1200.0 + vel_norm * 7800.0
+
+  if is_drum {
+    atk_s = 0.001
+    sus_lvl = 0.001
+    if pitch == 35 || pitch == 36 {
+      // Kick drum
+      freq = 148.0
+      pitch_mul = (-14.0 * self.inv_sr).exp()
+      dec_s = 0.24
+      rel_s = 0.14
+      h2 = 0.12
+      h3 = 0.0
+      noise_amt = 0.14
+      noise_tau = 0.012
+      lpf_hz = 480.0
+    } else if pitch == 38 || pitch == 40 {
+      // Snare drum
+      freq = 190.0
+      pitch_mul = (-4.0 * self.inv_sr).exp()
+      dec_s = 0.20
+      rel_s = 0.14
+      h2 = 0.18
+      h3 = 0.08
+      noise_amt = 0.72
+      noise_tau = 0.085
+      lpf_hz = 6500.0
+    } else if pitch == 42 || pitch == 44 || pitch == 46 {
+      // Hi-hat
+      freq = 5400.0
+      dec_s = if pitch == 46 { 0.35 } else { 0.065 }
+      rel_s = 0.06
+      h2 = 0.0
+      h3 = 0.0
+      noise_amt = 0.85
+      noise_tau = dec_s * 0.7
+      lpf_hz = 14000.0
+    } else {
+      // Toms / Cymbals / Percussion
+      freq = 220.0 + ((pitch - 36) % 24).to_double() * 24.0
+      pitch_mul = (-5.0 * self.inv_sr).exp()
+      dec_s = 0.28
+      rel_s = 0.16
+      h2 = 0.22
+      h3 = 0.10
+      noise_amt = 0.30
+      noise_tau = 0.05
+      lpf_hz = 5200.0
+    }
+  } else if fam == 0 {
+    // Piano / Acoustic Grand: bright attack harmonics + warm decay
+    let p_bright = rt_clamp(1.0 - (pitch - 21).to_double() / 110.0, 0.35, 1.0)
+    atk_s = 0.003
+    dec_s = 1.6 + 2.4 * p_bright
+    sus_lvl = 0.04
+    rel_s = 0.28
+    h2 = 0.36 * vel_norm
+    h3 = 0.18 * vel_norm
+    harm_tau = 0.38
+    noise_amt = 0.05 * vel_norm // soft hammer thump
+    noise_tau = 0.010
+    lpf_hz = 900.0 + vel_norm * 8500.0
+  } else if fam == 1 {
+    // Chromatic Percussion / Bell
+    atk_s = 0.002
+    dec_s = 1.8
+    sus_lvl = 0.02
+    rel_s = 0.45
+    r2 = 2.756
+    r3 = 5.404
+    h2 = 0.42
+    h3 = 0.22
+    harm_tau = 0.80
+    lpf_hz = 11000.0
+  } else if fam == 2 {
+    // Organ
+    atk_s = 0.012
+    dec_s = 0.40
+    sus_lvl = 0.85
+    rel_s = 0.12
+    r2 = 2.0
+    r3 = 3.0
+    h2 = 0.50
+    h3 = 0.32
+    harm_tau = 10.0
+    lpf_hz = 4800.0
+  } else if fam == 3 {
+    // Guitar / Plucked
+    atk_s = 0.003
+    dec_s = 1.4
+    sus_lvl = 0.04
+    rel_s = 0.22
+    h2 = 0.44
+    h3 = 0.26
+    harm_tau = 0.30
+    lpf_hz = 4200.0 + vel_norm * 4000.0
+  } else if fam == 4 {
+    // Bass
+    atk_s = 0.006
+    dec_s = 1.1
+    sus_lvl = 0.30
+    rel_s = 0.18
+    h2 = 0.38
+    h3 = 0.16
+    harm_tau = 0.28
+    lpf_hz = 1100.0 + vel_norm * 1800.0
+  } else if fam == 5 || fam == 6 || fam == 11 {
+    // Strings / Ensemble / Pad
+    atk_s = 0.11
+    dec_s = 1.0
+    sus_lvl = 0.82
+    rel_s = 0.55
+    r2 = 2.004
+    r3 = 3.007
+    h2 = 0.40
+    h3 = 0.24
+    harm_tau = 4.0
+    lpf_hz = 3600.0 + vel_norm * 3200.0
+  } else if fam == 7 || fam == 8 || fam == 9 {
+    // Brass / Reed / Pipe
+    atk_s = 0.045
+    dec_s = 0.65
+    sus_lvl = 0.72
+    rel_s = 0.22
+    h2 = 0.48
+    h3 = 0.28
+    harm_tau = 1.5
+    lpf_hz = 3000.0 + vel_norm * 4200.0
+  } else {
+    // Synth Lead / FX
+    atk_s = 0.008
+    dec_s = 0.9
+    sus_lvl = 0.60
+    rel_s = 0.28
+    r2 = 2.003
+    r3 = 3.005
+    h2 = 0.45
+    h3 = 0.28
+    harm_tau = 1.2
+    lpf_hz = 4500.0 + vel_norm * 5500.0
+  }
+
+  let pitch_scale = if is_drum {
+    0.85
+  } else {
+    rt_clamp(1.08 - (pitch - 21).to_double() / 120.0, 0.45, 1.08)
+  }
+
+  let tbl_step = sine_tbl_size.to_double() * self.inv_sr
+  let atk_samples = rt_max(atk_s * self.sample_rate, 1.0)
+  let dec_samples = rt_max(dec_s * self.sample_rate, 16.0)
+  let rel_samples = rt_max(rel_s * self.sample_rate, 48.0)
+
+  v.active = true
+  v.is_sf2 = false
+  v.channel = ch
+  v.pitch = pitch
+  v.age = self.age_counter
+  v.held = true
+  v.sustained = false
+
+  v.ph1 = 0.0
+  v.ph2 = 0.0
+  v.ph3 = 0.0
+  v.inc1 = freq * tbl_step
+  v.inc2 = freq * r2 * tbl_step
+  v.inc3 = freq * r3 * tbl_step
+  v.h2_amt = h2
+  v.h3_amt = h3
+  v.harm_env = 1.0
+  v.harm_mul = (-self.inv_sr / harm_tau).exp()
+  v.noise_amt = noise_amt
+  v.noise_env = if noise_amt > 0.0 { 1.0 } else { 0.0 }
+  v.noise_mul = (-self.inv_sr / noise_tau).exp()
+  v.pitch_mul = pitch_mul
+
+  v.env_stage = 1
+  v.env = 0.0
+  v.atk_inc = 1.0 / atk_samples
+  v.hold_left = 0
+  v.dec_mul = (-6.907755278982137 / dec_samples).exp()
+  v.sus_level = sus_lvl
+  v.rel_mul = (-6.907755278982137 / rel_samples).exp()
+
+  v.lpf_z = 0.0
+  v.lpf_alpha = rt_clamp(1.0 - (-rt_two_pi * lpf_hz * self.inv_sr).exp(), 0.005, 1.0)
+  v.base_gain = 0.30 * vel_norm * vel_norm * pitch_scale
+  v.zone_pan = if is_drum {
+    0.0
+  } else {
+    rt_clamp(((pitch - 60).to_double() / 44.0) * 0.48, -0.48, 0.48)
+  }
+  v.zone_rev = 0.0
+  self.update_voice_mix(v)
+}
+
+/// Trigger a note-on event on MIDI channel `ch` (0..15).
+pub fn RealtimeSynth::note_on(self : RealtimeSynth, ch : Int, pitch : Int, velocity : Int) -> Unit {
+  if ch < 0 || ch >= 16 || pitch < 0 || pitch > 127 {
+    return
+  }
+  if velocity <= 0 {
+    self.note_off(ch, pitch)
+    return
+  }
+  let vel = if velocity > 127 { 127 } else { velocity }
+
+  // Softly release any already-held identical (ch, pitch) to prevent buildup
+  let mut i = 0
+  while i < max_voices {
+    let v = self.voices[i]
+    if v.active && v.channel == ch && v.pitch == pitch && v.env_stage != 5 {
+      v.held = false
+      v.sustained = false
+      v.env_stage = 5
+      v.rel_mul = (-6.907755278982137 / (0.045 * self.sample_rate)).exp()
+    }
+    i += 1
+  }
+
+  let mut triggered_sf2 = false
+  match self.sf2 {
+    Some(bank) => {
+      let c = self.channels[ch]
+      if c.preset_idx < 0 || c.preset_idx >= bank.presets.length() {
+        c.preset_idx = sf2_find_preset(bank, c.bank, c.program)
+      }
+      if c.preset_idx >= 0 && c.preset_idx < bank.presets.length() {
+        let preset = bank.presets[c.preset_idx]
+        let mut zi = 0
+        let mut matched = 0
+        while zi < preset.zones.length() && matched < 4 {
+          let z = preset.zones[zi]
+          if pitch >= z.key_lo && pitch <= z.key_hi && vel >= z.vel_lo && vel <= z.vel_hi {
+            self.trigger_sf2_zone(bank, z, ch, pitch, vel)
+            triggered_sf2 = true
+            matched += 1
+          }
+          zi += 1
+        }
+      }
+    }
+    None => ()
+  }
+
+  if !triggered_sf2 {
+    self.trigger_gm_fallback(ch, pitch, vel)
+  }
+}
+
+/// Release a note on MIDI channel `ch` (respects CC 64 sustain pedal).
+pub fn RealtimeSynth::note_off(self : RealtimeSynth, ch : Int, pitch : Int) -> Unit {
+  if ch < 0 || ch >= 16 {
+    return
+  }
+  let sus = self.channels[ch].sustain
+  let mut i = 0
+  while i < max_voices {
+    let v = self.voices[i]
+    if v.active && v.channel == ch && v.pitch == pitch && v.held {
+      v.held = false
+      if sus {
+        v.sustained = true
+      } else {
+        v.env_stage = 5
+      }
+    }
+    i += 1
+  }
+}
+
+/// Handle a MIDI Control Change message (CC 0 bank, CC 7 vol, CC 10 pan, CC 11 expr, CC 64 sustain, CC 91 reverb, CC 120/123 panic).
+pub fn RealtimeSynth::control_change(self : RealtimeSynth, ch : Int, cc : Int, value : Int) -> Unit {
+  if ch < 0 || ch >= 16 {
+    return
+  }
+  let cc_val = if value < 0 { 0 } else if value > 127 { 127 } else { value }
+  let c = self.channels[ch]
+  if cc == 0 {
+    c.bank = cc_val
+    match self.sf2 {
+      Some(bank) => c.preset_idx = sf2_find_preset(bank, c.bank, c.program)
+      None => c.preset_idx = -1
+    }
+  } else if cc == 7 {
+    c.volume = cc_val.to_double() / 127.0
+    self.refresh_channel_voices(ch)
+  } else if cc == 10 {
+    c.pan = rt_clamp((cc_val.to_double() - 64.0) / 63.0, -1.0, 1.0)
+    self.refresh_channel_voices(ch)
+  } else if cc == 11 {
+    c.expression = cc_val.to_double() / 127.0
+    self.refresh_channel_voices(ch)
+  } else if cc == 64 {
+    let down = cc_val >= 64
+    let was_down = c.sustain
+    c.sustain = down
+    self.refresh_channel_voices(ch)
+    if was_down && !down {
+      // Release all voices held only by sustain pedal on this channel
+      let mut i = 0
+      while i < max_voices {
+        let v = self.voices[i]
+        if v.active && v.channel == ch && v.sustained && !v.held {
+          v.sustained = false
+          v.env_stage = 5
+        }
+        i += 1
+      }
+    }
+  } else if cc == 91 {
+    c.reverb = rt_clamp(cc_val.to_double() / 127.0, 0.0, 1.0)
+    self.refresh_channel_voices(ch)
+  } else if cc == 120 || cc == 123 {
+    self.all_notes_off()
+  }
+}
+
+/// Set MIDI program and bank on channel `ch`.
+pub fn RealtimeSynth::program_change(self : RealtimeSynth, ch : Int, bank : Int, program : Int) -> Unit {
+  if ch < 0 || ch >= 16 {
+    return
+  }
+  let c = self.channels[ch]
+  c.bank = if bank >= 0 { bank } else if ch == 9 { 128 } else { 0 }
+  c.program = if program < 0 { 0 } else if program > 127 { 127 } else { program }
+  match self.sf2 {
+    Some(sf) => c.preset_idx = sf2_find_preset(sf, c.bank, c.program)
+    None => c.preset_idx = -1
+  }
+}
+
+/// Set mixer track volume percentage (0..150) on channel `ch`.
+pub fn RealtimeSynth::set_channel_volume(self : RealtimeSynth, ch : Int, pct : Int) -> Unit {
+  if ch < 0 || ch >= 16 {
+    return
+  }
+  self.channels[ch].track_vol = rt_clamp(pct.to_double() / 100.0, 0.0, 1.5)
+  self.refresh_channel_voices(ch)
+}
+
+/// Set master output volume percentage (0..150).
+pub fn RealtimeSynth::set_master_volume(self : RealtimeSynth, pct : Int) -> Unit {
+  self.master_gain = rt_clamp(pct.to_double() / 100.0, 0.0, 1.5)
+}
+
+/// Trigger a crisp pitch-swept metronome click (accent = downbeat).
+pub fn RealtimeSynth::play_click(self : RealtimeSynth, accent : Bool) -> Unit {
+  self.click_active = true
+  self.click_phase = 0.0
+  self.click_freq = if accent { 1320.0 } else { 920.0 }
+  self.click_freq_mul = (-18.0 * self.inv_sr).exp()
+  self.click_env = 1.0
+  self.click_env_mul = (-6.907755278982137 / (0.042 * self.sample_rate)).exp()
+  self.click_gain = if accent { 0.34 } else { 0.22 }
+}
+
+/// Immediately release/silence all voices and reset sustain pedals.
+pub fn RealtimeSynth::all_notes_off(self : RealtimeSynth) -> Unit {
+  let mut i = 0
+  while i < max_voices {
+    let v = self.voices[i]
+    v.active = false
+    v.held = false
+    v.sustained = false
+    v.env_stage = 0
+    v.env = 0.0
+    i += 1
+  }
+  i = 0
+  while i < 16 {
+    self.channels[i].sustain = false
+    i += 1
+  }
+  self.active_count = 0
+  self.click_active = false
+  self.body_lp_l = 0.0
+  self.body_lp_r = 0.0
+  clear_reverb(self.reverb)
+}
+
+/// Render `frames` stereo audio samples into `self.out_l[0..frames]` and `self.out_r[0..frames]`.
+/// Performs ZERO heap allocations and returns the active voice count.
+pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
+  let frames = if raw_frames <= 0 {
+    return 0
+  } else if raw_frames > max_block_frames {
+    max_block_frames
+  } else {
+    raw_frames
+  }
+
+  let out_l = self.out_l
+  let out_r = self.out_r
+  let rev_l = self.rev_l
+  let rev_r = self.rev_r
+
+  let mut f = 0
+  while f < frames {
+    out_l[f] = 0.0
+    out_r[f] = 0.0
+    rev_l[f] = 0.0
+    rev_r[f] = 0.0
+    f += 1
+  }
+
+  let mut active = 0
+  let sine_tbl = self.sine_tbl
+
+  // 1. Render all active voices
+  let mut vi = 0
+  while vi < max_voices {
+    let v = self.voices[vi]
+    if v.active {
+      if v.is_sf2 {
+        match self.sf2 {
+          Some(bank) => {
+            let data = bank.data
+            let smpl_base = bank.smpl_offset
+            let s_end = v.sample_end
+            let l_start = v.loop_start
+            let l_end = v.loop_end
+            let l_len = (l_end - l_start).to_double()
+            let l_mode = v.loop_mode
+            let step = v.step
+            let atk_inc = v.atk_inc
+            let dec_mul = v.dec_mul
+            let sus_lvl = v.sus_level
+            let rel_mul = v.rel_mul
+            let lpf_alpha = v.lpf_alpha
+            let gl = v.gain_l
+            let gr = v.gain_r
+            let rsend = v.rev_send
+
+            let mut pos = v.pos
+            let mut stage = v.env_stage
+            let mut env = v.env
+            let mut hold_left = v.hold_left
+            let mut lpf_z = v.lpf_z
+            let mut alive = true
+
+            f = 0
+            while f < frames && alive {
+              // Advance envelope
+              if stage == 1 {
+                env = env + atk_inc
+                if env >= 1.0 {
+                  env = 1.0
+                  stage = if hold_left > 0 { 2 } else { 3 }
+                }
+              } else if stage == 2 {
+                hold_left -= 1
+                if hold_left <= 0 {
+                  stage = 3
+                }
+              } else if stage == 3 {
+                env = sus_lvl + (env - sus_lvl) * dec_mul
+                if (env - sus_lvl).abs() < 0.0004 {
+                  env = sus_lvl
+                  stage = 4
+                }
+              } else if stage == 5 {
+                env = env * rel_mul
+                if env < 0.00025 {
+                  alive = false
+                  break
+                }
+              }
+
+              // Read interpolated 16-bit LE PCM sample directly from SF2 Bytes
+              let mut idx = pos.floor().to_int()
+              let frac = pos - idx.to_double()
+              if idx >= s_end - 1 {
+                if l_mode == 1 || (l_mode == 3 && stage != 5) {
+                  pos = l_start.to_double() + (pos - l_end.to_double())
+                  idx = pos.floor().to_int()
+                  if idx < l_start || idx >= s_end - 1 {
+                    idx = l_start
+                    pos = l_start.to_double()
+                  }
+                } else {
+                  alive = false
+                  break
+                }
+              }
+
+              let bo0 = smpl_base + idx * 2
+              let raw0 = data[bo0].to_int() | (data[bo0 + 1].to_int() << 8)
+              let s0 = (if raw0 >= 32768 { raw0 - 65536 } else { raw0 }).to_double() * i16_scale
+
+              let mut idx1 = idx + 1
+              if (l_mode == 1 || (l_mode == 3 && stage != 5)) && idx1 >= l_end {
+                idx1 = l_start
+              }
+              let bo1 = smpl_base + idx1 * 2
+              let raw1 = data[bo1].to_int() | (data[bo1 + 1].to_int() << 8)
+              let s1 = (if raw1 >= 32768 { raw1 - 65536 } else { raw1 }).to_double() * i16_scale
+
+              let raw_sig = s0 + frac * (s1 - s0)
+              lpf_z = lpf_z + lpf_alpha * (raw_sig - lpf_z)
+              let sig = lpf_z * env
+              let sl = sig * gl
+              let sr_s = sig * gr
+              out_l[f] = out_l[f] + sl
+              out_r[f] = out_r[f] + sr_s
+              rev_l[f] = rev_l[f] + sl * rsend
+              rev_r[f] = rev_r[f] + sr_s * rsend
+
+              pos = pos + step
+              if (l_mode == 1 || (l_mode == 3 && stage != 5)) && pos >= l_end.to_double() {
+                pos = pos - l_len
+                if pos >= l_end.to_double() {
+                  pos = l_start.to_double()
+                }
+              }
+              f += 1
+            }
+
+            v.pos = pos
+            v.env_stage = stage
+            v.env = env
+            v.hold_left = hold_left
+            v.lpf_z = lpf_z
+            if !alive {
+              v.active = false
+              v.env_stage = 0
+            } else {
+              active += 1
+            }
+          }
+          None => {
+            v.active = false
+          }
+        }
+      } else {
+        // GM Wavetable Fallback Voice (zero trig calls per sample)
+        let mut ph1 = v.ph1
+        let mut ph2 = v.ph2
+        let mut ph3 = v.ph3
+        let mut inc1 = v.inc1
+        let mut inc2 = v.inc2
+        let mut inc3 = v.inc3
+        let pitch_mul = v.pitch_mul
+        let h2_amt = v.h2_amt
+        let h3_amt = v.h3_amt
+        let mut harm_env = v.harm_env
+        let harm_mul = v.harm_mul
+        let noise_amt = v.noise_amt
+        let mut noise_env = v.noise_env
+        let noise_mul = v.noise_mul
+        let atk_inc = v.atk_inc
+        let dec_mul = v.dec_mul
+        let sus_lvl = v.sus_level
+        let rel_mul = v.rel_mul
+        let lpf_alpha = v.lpf_alpha
+        let gl = v.gain_l
+        let gr = v.gain_r
+        let rsend = v.rev_send
+
+        let mut stage = v.env_stage
+        let mut env = v.env
+        let mut lpf_z = v.lpf_z
+        let mut rng = self.rng_state
+        let mut alive = true
+
+        f = 0
+        while f < frames && alive {
+          if stage == 1 {
+            env = env + atk_inc
+            if env >= 1.0 {
+              env = 1.0
+              stage = 3
+            }
+          } else if stage == 3 {
+            env = sus_lvl + (env - sus_lvl) * dec_mul
+            if (env - sus_lvl).abs() < 0.0004 {
+              env = sus_lvl
+              stage = 4
+            }
+          } else if stage == 5 {
+            env = env * rel_mul
+            if env < 0.00025 {
+              alive = false
+              break
+            }
+          }
+
+          let i1 = ph1.floor().to_int() & sine_tbl_mask
+          let i2 = ph2.floor().to_int() & sine_tbl_mask
+          let i3 = ph3.floor().to_int() & sine_tbl_mask
+          let mut raw_sig = sine_tbl[i1] +
+            h2_amt * harm_env * sine_tbl[i2] +
+            h3_amt * harm_env * harm_env * sine_tbl[i3]
+
+          if noise_amt > 0.0 && noise_env > 0.001 {
+            // Fast LCG white noise for hammer click / drums
+            rng = (rng * 1664525 + 1013904223) & 0x7FFFFFFF
+            let nz = (rng.to_double() / 1073741824.0) - 1.0
+            raw_sig = raw_sig + nz * noise_amt * noise_env
+            noise_env = noise_env * noise_mul
+          }
+
+          lpf_z = lpf_z + lpf_alpha * (raw_sig - lpf_z)
+          let sig = lpf_z * env
+          let sl = sig * gl
+          let sr_s = sig * gr
+          out_l[f] = out_l[f] + sl
+          out_r[f] = out_r[f] + sr_s
+          rev_l[f] = rev_l[f] + sl * rsend
+          rev_r[f] = rev_r[f] + sr_s * rsend
+
+          ph1 = ph1 + inc1
+          if ph1 >= 2048.0 { ph1 = ph1 - 2048.0 }
+          ph2 = ph2 + inc2
+          if ph2 >= 2048.0 { ph2 = ph2 - 2048.0 }
+          ph3 = ph3 + inc3
+          if ph3 >= 2048.0 { ph3 = ph3 - 2048.0 }
+
+          if pitch_mul != 1.0 {
+            inc1 = inc1 * pitch_mul
+            inc2 = inc2 * pitch_mul
+            inc3 = inc3 * pitch_mul
+          }
+          harm_env = harm_env * harm_mul
+          f += 1
+        }
+
+        self.rng_state = rng
+        v.ph1 = ph1
+        v.ph2 = ph2
+        v.ph3 = ph3
+        v.inc1 = inc1
+        v.inc2 = inc2
+        v.inc3 = inc3
+        v.harm_env = harm_env
+        v.noise_env = noise_env
+        v.env_stage = stage
+        v.env = env
+        v.lpf_z = lpf_z
+        if !alive {
+          v.active = false
+          v.env_stage = 0
+        } else {
+          active += 1
+        }
+      }
+    }
+    vi += 1
+  }
+
+  // 2. Render dedicated metronome click voice
+  if self.click_active {
+    let tbl_step = sine_tbl_size.to_double() * self.inv_sr
+    let mut ph = self.click_phase
+    let mut freq = self.click_freq
+    let fmul = self.click_freq_mul
+    let mut cenv = self.click_env
+    let emul = self.click_env_mul
+    let cg = self.click_gain
+    f = 0
+    while f < frames && cenv > 0.0005 {
+      let idx = ph.floor().to_int() & sine_tbl_mask
+      let s = sine_tbl[idx] * cenv * cg
+      out_l[f] = out_l[f] + s
+      out_r[f] = out_r[f] + s
+      ph = ph + freq * tbl_step
+      if ph >= 2048.0 { ph = ph - 2048.0 }
+      freq = freq * fmul
+      cenv = cenv * emul
+      f += 1
+    }
+    self.click_phase = ph
+    self.click_freq = freq
+    self.click_env = cenv
+    if cenv <= 0.0005 {
+      self.click_active = false
+    } else {
+      active += 1
+    }
+  }
+
+  // 3. Concert Hall Acoustic Space: Early Reflections + Stereo Freeverb Tail
+  let rev = self.reverb
+  if active > 0 {
+    rev.tail_samples = (self.sample_rate * 2.6).round().to_int()
+  }
+  if rev.tail_samples > 0 {
+    let fb = rev.feedback
+    let damp1 = rev.damp
+    let damp2 = 1.0 - damp1
+    let wet = rev.wet
+    let er_wet = rev.er_wet
+    let er_bl = rev.er_buf_l
+    let er_br = rev.er_buf_r
+    let er_len = rev.er_len
+    let mut er_idx = rev.er_idx
+    let etl0 = rev.er_taps_l[0]
+    let etl1 = rev.er_taps_l[1]
+    let etl2 = rev.er_taps_l[2]
+    let etr0 = rev.er_taps_r[0]
+    let etr1 = rev.er_taps_r[1]
+    let etr2 = rev.er_taps_r[2]
+
+    let cl0 = rev.combs_l[0]
+    let cl1 = rev.combs_l[1]
+    let cl2 = rev.combs_l[2]
+    let cl3 = rev.combs_l[3]
+    let cr0 = rev.combs_r[0]
+    let cr1 = rev.combs_r[1]
+    let cr2 = rev.combs_r[2]
+    let cr3 = rev.combs_r[3]
+    let al0 = rev.aps_l[0]
+    let al1 = rev.aps_l[1]
+    let ar0 = rev.aps_r[0]
+    let ar1 = rev.aps_r[1]
+
+    f = 0
+    while f < frames {
+      let send_l = rev_l[f]
+      let send_r = rev_r[f]
+
+      // Stage 3a: Stereo Early Reflections (wood stage & side wall bounce)
+      er_bl[er_idx] = send_l
+      er_br[er_idx] = send_r
+      let mut i_l0 = er_idx - etl0; if i_l0 < 0 { i_l0 += er_len }
+      let mut i_l1 = er_idx - etl1; if i_l1 < 0 { i_l1 += er_len }
+      let mut i_l2 = er_idx - etl2; if i_l2 < 0 { i_l2 += er_len }
+      let mut i_r0 = er_idx - etr0; if i_r0 < 0 { i_r0 += er_len }
+      let mut i_r1 = er_idx - etr1; if i_r1 < 0 { i_r1 += er_len }
+      let mut i_r2 = er_idx - etr2; if i_r2 < 0 { i_r2 += er_len }
+
+      let er_l = er_bl[i_l0] * 0.52 - er_br[i_r1] * 0.36 + er_bl[i_l2] * 0.28
+      let er_r = er_br[i_r0] * 0.52 - er_bl[i_l1] * 0.36 + er_br[i_r2] * 0.28
+      er_idx += 1
+      if er_idx >= er_len { er_idx = 0 }
+
+      let in_l = (send_l + er_l * 0.35) * 0.24
+      let in_r = (send_r + er_r * 0.35) * 0.24
+
+      // Stage 3b: 4 parallel damped comb filters (Left)
+      let y0l = cl0.buf[cl0.idx]
+      cl0.lp = y0l * damp2 + cl0.lp * damp1
+      cl0.buf[cl0.idx] = in_l + cl0.lp * fb
+      cl0.idx += 1
+      if cl0.idx >= cl0.len { cl0.idx = 0 }
+
+      let y1l = cl1.buf[cl1.idx]
+      cl1.lp = y1l * damp2 + cl1.lp * damp1
+      cl1.buf[cl1.idx] = in_l + cl1.lp * fb
+      cl1.idx += 1
+      if cl1.idx >= cl1.len { cl1.idx = 0 }
+
+      let y2l = cl2.buf[cl2.idx]
+      cl2.lp = y2l * damp2 + cl2.lp * damp1
+      cl2.buf[cl2.idx] = in_l + cl2.lp * fb
+      cl2.idx += 1
+      if cl2.idx >= cl2.len { cl2.idx = 0 }
+
+      let y3l = cl3.buf[cl3.idx]
+      cl3.lp = y3l * damp2 + cl3.lp * damp1
+      cl3.buf[cl3.idx] = in_l + cl3.lp * fb
+      cl3.idx += 1
+      if cl3.idx >= cl3.len { cl3.idx = 0 }
+
+      let mut wl = y0l + y1l + y2l + y3l
+
+      // 2 series allpass diffusers (Left)
+      let a0l = al0.buf[al0.idx]
+      al0.buf[al0.idx] = wl + a0l * 0.5
+      wl = a0l - wl * 0.5
+      al0.idx += 1
+      if al0.idx >= al0.len { al0.idx = 0 }
+
+      let a1l = al1.buf[al1.idx]
+      al1.buf[al1.idx] = wl + a1l * 0.5
+      wl = a1l - wl * 0.5
+      al1.idx += 1
+      if al1.idx >= al1.len { al1.idx = 0 }
+
+      // 4 parallel damped comb filters (Right)
+      let y0r = cr0.buf[cr0.idx]
+      cr0.lp = y0r * damp2 + cr0.lp * damp1
+      cr0.buf[cr0.idx] = in_r + cr0.lp * fb
+      cr0.idx += 1
+      if cr0.idx >= cr0.len { cr0.idx = 0 }
+
+      let y1r = cr1.buf[cr1.idx]
+      cr1.lp = y1r * damp2 + cr1.lp * damp1
+      cr1.buf[cr1.idx] = in_r + cr1.lp * fb
+      cr1.idx += 1
+      if cr1.idx >= cr1.len { cr1.idx = 0 }
+
+      let y2r = cr2.buf[cr2.idx]
+      cr2.lp = y2r * damp2 + cr2.lp * damp1
+      cr2.buf[cr2.idx] = in_r + cr2.lp * fb
+      cr2.idx += 1
+      if cr2.idx >= cr2.len { cr2.idx = 0 }
+
+      let y3r = cr3.buf[cr3.idx]
+      cr3.lp = y3r * damp2 + cr3.lp * damp1
+      cr3.buf[cr3.idx] = in_r + cr3.lp * fb
+      cr3.idx += 1
+      if cr3.idx >= cr3.len { cr3.idx = 0 }
+
+      let mut wr = y0r + y1r + y2r + y3r
+
+      // 2 series allpass diffusers (Right)
+      let a0r = ar0.buf[ar0.idx]
+      ar0.buf[ar0.idx] = wr + a0r * 0.5
+      wr = a0r - wr * 0.5
+      ar0.idx += 1
+      if ar0.idx >= ar0.len { ar0.idx = 0 }
+
+      let a1r = ar1.buf[ar1.idx]
+      ar1.buf[ar1.idx] = wr + a1r * 0.5
+      wr = a1r - wr * 0.5
+      ar1.idx += 1
+      if ar1.idx >= ar1.len { ar1.idx = 0 }
+
+      out_l[f] = out_l[f] + er_l * er_wet + wl * wet
+      out_r[f] = out_r[f] + er_r * er_wet + wr * wet
+      f += 1
+    }
+
+    rev.er_idx = er_idx
+    rev.tail_samples -= frames
+    if rev.tail_samples < 0 { rev.tail_samples = 0 }
+  }
+
+  // 4. Acoustic Soundboard Warmth (+2.0 dB gentle low-shelf @ 190 Hz) + Master Soft Limiter
+  let mg = self.master_gain
+  let ba = self.body_alpha
+  let mut bl = self.body_lp_l
+  let mut br = self.body_lp_r
+  let mut pk = 0.0
+  f = 0
+  while f < frames {
+    let xl = out_l[f]
+    let xr = out_r[f]
+    bl = bl + ba * (xl - bl)
+    br = br + ba * (xr - br)
+    let raw_l = (xl + bl * 0.24) * mg
+    let raw_r = (xr + br * 0.24) * mg
+    let lim_l = rt_clamp(raw_l / (1.0 + raw_l.abs() * 0.28), -0.99, 0.99)
+    let lim_r = rt_clamp(raw_r / (1.0 + raw_r.abs() * 0.28), -0.99, 0.99)
+    out_l[f] = lim_l
+    out_r[f] = lim_r
+    let al = lim_l.abs()
+    let ar = lim_r.abs()
+    if al > pk { pk = al }
+    if ar > pk { pk = ar }
+    f += 1
+  }
+  self.body_lp_l = bl
+  self.body_lp_r = br
+
+  self.active_count = active
+  self.peak = pk
+  active
+}

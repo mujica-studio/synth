@@ -1,4 +1,7 @@
-// Standalone 16-Channel GM + SoundFont2 (.sf2) Web Audio Synthesizer & WebMIDI Bridge for Mujica Studio.
+// Standalone 16-Channel GM + SoundFont2 (.sf2) Web Audio Host Bridge & WebMIDI Controller for Mujica Studio.
+// Powered by Mujica Studio's pure-Pion WebAssembly synthesizer (`mujica_synth.wasm`) running inside
+// a dedicated real-time `AudioWorkletProcessor` (`mujica_synth_worklet.mjs`), with an automatic
+// main-thread Pion WASM fallback when `AudioWorklet` is unavailable (e.g. non-secure HTTP origins).
 // Consumes the structured `__MUJICA_AUDIO__:` / `__MUJICA_SETTINGS_SAVE__:` / `__MUJICA_MIDI_CTL__:`
 // wire protocols emitted by `mujica_synth`.
 
@@ -16,7 +19,7 @@ export function parseAudioWire(line) {
   const parts = line.slice(AUDIO_WIRE_PREFIX.length).split(":");
   const kind = (parts[0] || "").toUpperCase();
   if (kind === "ON") {
-    // Support both v0.2 (ON:ch:pitch:vel) and v0.1 (ON:pitch:vel)
+    // Support both v0.2+ (ON:ch:pitch:vel) and v0.1 (ON:pitch:vel)
     if (parts.length >= 4) {
       return {
         type: "ON",
@@ -85,520 +88,420 @@ export function parseAudioWire(line) {
   return null;
 }
 
-// --- Zero-dependency SoundFont2 (.sf2) RIFF Parser ---
-
-function readFourCC(dv, off) {
-  return String.fromCharCode(
-    dv.getUint8(off),
-    dv.getUint8(off + 1),
-    dv.getUint8(off + 2),
-    dv.getUint8(off + 3),
-  );
-}
-
-function readCString(bytes, start, len) {
-  let out = "";
-  for (let i = 0; i < len && start + i < bytes.length; i++) {
-    const b = bytes[start + i];
-    if (b === 0) break;
-    if (b >= 32 && b < 127) out += String.fromCharCode(b);
-  }
-  return out.trim();
-}
-
-export function parseSoundFont2(arrayBuffer, fileName = "Custom.sf2") {
-  const bytes = new Uint8Array(arrayBuffer);
-  const dv = new DataView(arrayBuffer);
-  if (bytes.length < 32 || readFourCC(dv, 0) !== "RIFF" || readFourCC(dv, 8) !== "sfbk") {
+// Fast header validation + preset count scan (actual full SF2 RIFF/sfbk parsing runs in Pion WASM).
+function quickValidateSf2(arrayBuffer) {
+  const bytes = arrayBuffer instanceof Uint8Array ? arrayBuffer : new Uint8Array(arrayBuffer);
+  if (bytes.length < 64) {
     throw new Error("Not a valid SoundFont2 (RIFF/sfbk) file");
   }
-
-  let smplOffset = 0;
-  let smplLen = 0;
-  const subchunks = {};
-
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const fourcc = (off) =>
+    String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+  if (fourcc(0) !== "RIFF" || fourcc(8) !== "sfbk") {
+    throw new Error("Not a valid SoundFont2 (RIFF/sfbk) file");
+  }
+  let presets = 0;
   let pos = 12;
   while (pos + 8 <= bytes.length) {
-    const id = readFourCC(dv, pos);
-    const size = dv.getUint32(pos + 4, true);
+    const id = fourcc(pos);
+    const sz = dv.getUint32(pos + 4, true);
     const body = pos + 8;
-    if (id === "LIST" && body + 4 <= bytes.length) {
-      const listType = readFourCC(dv, body);
+    if (body + sz > bytes.length) break;
+    if (id === "LIST" && sz >= 4 && fourcc(body) === "pdta") {
       let sp = body + 4;
-      const listEnd = Math.min(bytes.length, body + size);
-      while (sp + 8 <= listEnd) {
-        const sid = readFourCC(dv, sp);
-        const ssize = dv.getUint32(sp + 4, true);
-        const sbody = sp + 8;
-        if (listType === "sdta" && sid === "smpl") {
-          smplOffset = sbody;
-          smplLen = Math.min(ssize, bytes.length - sbody);
-        } else if (listType === "pdta") {
-          subchunks[sid] = { offset: sbody, size: Math.min(ssize, bytes.length - sbody) };
+      const end = body + sz;
+      while (sp + 8 <= end) {
+        const sid = fourcc(sp);
+        const ssz = dv.getUint32(sp + 4, true);
+        if (sid === "phdr") {
+          presets = Math.max(0, Math.floor(ssz / 38) - 1);
+          break;
         }
-        sp = sbody + ssize + (ssize & 1);
+        sp += 8 + ssz + (ssz & 1);
       }
+      break;
     }
-    pos = body + size + (size & 1);
+    pos = body + sz + (sz & 1);
   }
-
-  if (!smplLen || !subchunks.phdr || !subchunks.shdr || !subchunks.inst) {
-    throw new Error("SoundFont2 missing required sdta/pdta chunks");
-  }
-
-  // Decode 16-bit PCM sample pool into Float32Array
-  const sampleCount = Math.floor(smplLen / 2);
-  const pcm = new Float32Array(sampleCount);
-  for (let i = 0; i < sampleCount; i++) {
-    pcm[i] = dv.getInt16(smplOffset + i * 2, true) / 32768;
-  }
-
-  // Sample headers (shdr: 46 bytes each)
-  const shdrs = [];
-  for (let o = subchunks.shdr.offset; o + 46 <= subchunks.shdr.offset + subchunks.shdr.size; o += 46) {
-    shdrs.push({
-      name: readCString(bytes, o, 20),
-      start: dv.getUint32(o + 20, true),
-      end: dv.getUint32(o + 24, true),
-      loopStart: dv.getUint32(o + 28, true),
-      loopEnd: dv.getUint32(o + 32, true),
-      sampleRate: dv.getUint32(o + 36, true) || 44100,
-      originalPitch: dv.getUint8(o + 40),
-      pitchCorrection: dv.getInt8(o + 41),
-      sampleType: dv.getUint16(o + 44, true),
-    });
-  }
-
-  const readBags = (chunk) => {
-    const out = [];
-    if (!chunk) return out;
-    for (let o = chunk.offset; o + 4 <= chunk.offset + chunk.size; o += 4) {
-      out.push({ genIdx: dv.getUint16(o, true), modIdx: dv.getUint16(o + 2, true) });
-    }
-    return out;
-  };
-  const readGens = (chunk) => {
-    const out = [];
-    if (!chunk) return out;
-    for (let o = chunk.offset; o + 4 <= chunk.offset + chunk.size; o += 4) {
-      out.push({
-        op: dv.getUint16(o, true),
-        i16: dv.getInt16(o + 2, true),
-        lo: dv.getUint8(o + 2),
-        hi: dv.getUint8(o + 3),
-      });
-    }
-    return out;
-  };
-
-  const pbags = readBags(subchunks.pbag);
-  const pgens = readGens(subchunks.pgen);
-  const ibags = readBags(subchunks.ibag);
-  const igens = readGens(subchunks.igen);
-
-  // Instrument headers (inst: 22 bytes each)
-  const insts = [];
-  for (let o = subchunks.inst.offset; o + 22 <= subchunks.inst.offset + subchunks.inst.size; o += 22) {
-    insts.push({
-      name: readCString(bytes, o, 20),
-      bagIdx: dv.getUint16(o + 20, true),
-    });
-  }
-
-  // Extract zones per instrument
-  const instZones = [];
-  for (let ii = 0; ii + 1 < insts.length; ii++) {
-    const b0 = insts[ii].bagIdx;
-    const b1 = insts[ii + 1].bagIdx;
-    const zones = [];
-    let globalZone = {};
-    for (let bi = b0; bi < b1 && bi + 1 < ibags.length; bi++) {
-      const g0 = ibags[bi].genIdx;
-      const g1 = ibags[bi + 1].genIdx;
-      const z = {
-        keyLo: 0,
-        keyHi: 127,
-        velLo: 0,
-        velHi: 127,
-        sampleId: -1,
-        rootKey: -1,
-        coarseTune: 0,
-        fineTune: 0,
-        sampleModes: 0,
-        releaseVolEnv: -12000,
-        attenuation: 0,
-      };
-      for (let gi = g0; gi < g1 && gi < igens.length; gi++) {
-        const g = igens[gi];
-        if (g.op === 43) { z.keyLo = g.lo; z.keyHi = g.hi; }
-        else if (g.op === 44) { z.velLo = g.lo; z.velHi = g.hi; }
-        else if (g.op === 53) { z.sampleId = g.i16 & 0xFFFF; }
-        else if (g.op === 58) { z.rootKey = g.i16; }
-        else if (g.op === 51) { z.coarseTune = g.i16; }
-        else if (g.op === 52) { z.fineTune = g.i16; }
-        else if (g.op === 54) { z.sampleModes = g.i16; }
-        else if (g.op === 38) { z.releaseVolEnv = g.i16; }
-        else if (g.op === 48) { z.attenuation = g.i16; }
-      }
-      if (z.sampleId < 0) {
-        globalZone = z;
-      } else if (z.sampleId < shdrs.length) {
-        const merged = { ...globalZone, ...z };
-        if (merged.sampleModes === 0 && globalZone.sampleModes) merged.sampleModes = globalZone.sampleModes;
-        zones.push(merged);
-      }
-    }
-    instZones.push(zones);
-  }
-
-  // Preset headers (phdr: 38 bytes each) -> map `${bank}:${program}` -> preset
-  const presets = new Map();
-  const phdrs = [];
-  for (let o = subchunks.phdr.offset; o + 38 <= subchunks.phdr.offset + subchunks.phdr.size; o += 38) {
-    phdrs.push({
-      name: readCString(bytes, o, 20),
-      program: dv.getUint16(o + 20, true),
-      bank: dv.getUint16(o + 22, true),
-      bagIdx: dv.getUint16(o + 24, true),
-    });
-  }
-  for (let pi = 0; pi + 1 < phdrs.length; pi++) {
-    const p = phdrs[pi];
-    const b0 = p.bagIdx;
-    const b1 = phdrs[pi + 1].bagIdx;
-    const zones = [];
-    for (let bi = b0; bi < b1 && bi + 1 < pbags.length; bi++) {
-      const g0 = pbags[bi].genIdx;
-      const g1 = pbags[bi + 1].genIdx;
-      let instId = -1;
-      let keyLo = 0, keyHi = 127;
-      for (let gi = g0; gi < g1 && gi < pgens.length; gi++) {
-        const g = pgens[gi];
-        if (g.op === 43) { keyLo = g.lo; keyHi = g.hi; }
-        else if (g.op === 41) { instId = g.i16 & 0xFFFF; }
-      }
-      if (instId >= 0 && instId < instZones.length) {
-        for (const iz of instZones[instId]) {
-          zones.push({
-            ...iz,
-            keyLo: Math.max(keyLo, iz.keyLo),
-            keyHi: Math.min(keyHi, iz.keyHi),
-          });
-        }
-      }
-    }
-    if (zones.length > 0) {
-      presets.set(`${p.bank}:${p.program}`, { name: p.name, bank: p.bank, program: p.program, zones });
-    }
-  }
-
-  return { fileName, pcm, shdrs, presets, sampleCount };
+  return { bytes, presets };
 }
 
-// --- 16-Channel GM + SoundFont2 Web Audio Synthesizer ---
+// --- Pure-Pion WebAssembly 16-Channel GM + SoundFont2 Synthesizer ---
 
 export class MujicaPianoSynth {
-  constructor() {
+  constructor(options = {}) {
+    this.engine = "pion-wasm";
     this.ctx = null;
-    this.master = null;
-    this.reverb = null;
-    this.masterGainValue = 0.78;
-    this.active = new Map();     // `${ch}:${pitch}` -> voice
-    this.sustained = new Set();  // `${ch}:${pitch}`
+    this.workletNode = null;
+    this.fallbackNode = null;
+    this._fallbackRt = null;
+    this._fallbackExp = null;
+    this._fallbackCachedBuf = null;
+    this._fallbackOutL = null;
+    this._fallbackOutR = null;
+
+    this._booting = false;
+    this._ready = false;
+    this._wasmUrl = options.wasmUrl || new URL("./mujica_synth.wasm", import.meta.url).href;
+    this._workletUrl = options.workletUrl || new URL("./mujica_synth_worklet.mjs", import.meta.url).href;
+    this._wasmBytesPromise = null;
+
+    this._queue = [];
+    this._sf2Raw = null; // { bytes: Uint8Array, name: string, presets: number }
+    this._sf2Sent = false;
+    this.sf2 = null; // Public status descriptor `{ fileName, presets }`
+    this.masterPct = 85;
     this.channels = Array.from({ length: 16 }, (_, i) => ({
       bank: i === 9 ? 128 : 0,
       program: 0,
-      volume: 1.0,
+      volPct: 100,
+      pan: 0.0,
+      expression: 127,
+      reverb: 32,
       sustain: false,
     }));
-    this.sf2 = null;
-    this.sf2BufferCache = new Map(); // sampleId -> AudioBuffer
     this.midiBridge = null;
     this.onStatus = null;
+
+    // Eagerly prefetch the tiny 62 KB Pion WASM binary in browser environments
+    if (typeof globalThis.fetch === "function" && typeof globalThis.window !== "undefined") {
+      this._prefetchWasm();
+    }
+  }
+
+  _prefetchWasm() {
+    if (!this._wasmBytesPromise) {
+      this._wasmBytesPromise = fetch(this._wasmUrl)
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${this._wasmUrl}`);
+          return r.arrayBuffer();
+        })
+        .catch((err) => {
+          this._wasmBytesPromise = null;
+          throw err;
+        });
+    }
+    return this._wasmBytesPromise;
   }
 
   ensure() {
     if (this.ctx) {
       if (this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
+      if (!this._ready && !this._booting) this._bootAudioEngine(this.ctx);
       return this.ctx;
     }
     const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
     if (!AC) return null;
-    const ctx = new AC();
-    const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -14;
-    comp.knee.value = 18;
-    comp.ratio.value = 4;
-    comp.attack.value = 0.003;
-    comp.release.value = 0.22;
-
-    const master = ctx.createGain();
-    master.gain.value = this.masterGainValue;
-    master.connect(comp);
-    comp.connect(ctx.destination);
-
-    // Stereo concert-hall algorithmic reverb (1.55s)
-    const convolver = ctx.createConvolver();
-    const sr = ctx.sampleRate;
-    const len = Math.floor(sr * 1.55);
-    const ir = ctx.createBuffer(2, len, sr);
-    for (let ch = 0; ch < 2; ch++) {
-      const data = ir.getChannelData(ch);
-      let lp = 0;
-      for (let i = 0; i < len; i++) {
-        const t = i / len;
-        const env = Math.pow(1 - t, 3.1) * (i < sr * 0.015 ? i / (sr * 0.015) : 1);
-        const n = (Math.random() * 2 - 1) * env;
-        lp = lp * 0.72 + n * 0.28;
-        data[i] = lp * 0.44;
-      }
-    }
-    convolver.buffer = ir;
-    const wet = ctx.createGain();
-    wet.gain.value = 0.24;
-    convolver.connect(wet);
-    wet.connect(master);
-
+    const ctx = new AC({ latencyHint: "interactive" });
     this.ctx = ctx;
-    this.master = master;
-    this.reverb = convolver;
+    this._bootAudioEngine(ctx);
     return ctx;
   }
 
-  loadSoundFont(arrayBuffer, fileName = "Custom.sf2") {
-    this.sf2 = parseSoundFont2(arrayBuffer, fileName);
-    this.sf2BufferCache.clear();
-    if (this.onStatus) {
-      this.onStatus(`SF2 loaded: ${fileName} (${this.sf2.presets.size} presets)`);
+  async _bootAudioEngine(ctx) {
+    if (this._booting || this._ready) return;
+    this._booting = true;
+    try {
+      const wasmBytes = await this._prefetchWasm();
+      if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
+        try {
+          await this._startWorklet(ctx, wasmBytes);
+          return;
+        } catch (workletErr) {
+          console.warn("Pion AudioWorklet unavailable, falling back to main-thread Pion WASM:", workletErr);
+        }
+      }
+      await this._startScriptProcessorFallback(ctx, wasmBytes);
+    } catch (err) {
+      console.error("Failed to initialize Pion WASM synthesizer:", err);
+      if (this.onStatus) this.onStatus(`Pion WASM synth error: ${err?.message || err}`);
+    } finally {
+      this._booting = false;
     }
-    return { name: fileName, presets: this.sf2.presets.size };
+  }
+
+  async _startWorklet(ctx, wasmBytes) {
+    await ctx.audioWorklet.addModule(this._workletUrl);
+    const node = new AudioWorkletNode(ctx, "mujica-pion-synth", {
+      numberOfInputs: 0,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+    });
+    node.connect(ctx.destination);
+    this.workletNode = node;
+    this.engine = "pion-wasm-worklet";
+
+    await new Promise((resolve, reject) => {
+      const onMsg = (ev) => {
+        const msg = ev.data;
+        if (!msg) return;
+        if (msg.type === "ready") {
+          this._ready = true;
+          this._syncInitialState();
+          resolve();
+        } else if (msg.type === "sf2Loaded") {
+          if (this.sf2) this.sf2.presets = msg.presets;
+          if (this.onStatus && msg.presets > 0) {
+            this.onStatus(`SF2 ready: ${msg.name} (${msg.presets} presets · Pion WASM)`);
+          }
+        } else if (msg.type === "error") {
+          console.error("[mujica-pion-synth worklet]", msg.message);
+          if (!this._ready) reject(new Error(msg.message));
+        }
+      };
+      node.port.onmessage = onMsg;
+      const copy = wasmBytes.slice(0);
+      node.port.postMessage({ type: "init", wasmBytes: copy }, [copy]);
+    });
+  }
+
+  async _startScriptProcessorFallback(ctx, wasmBytes) {
+    const rtUrl = new URL("./pion_wasm_rt_web.min.mjs", import.meta.url).href;
+    const { createPionRuntime } = await import(rtUrl);
+    const rt = createPionRuntime({
+      print: () => {},
+      println: () => {},
+      eprintln: (s) => console.error("[mujica-pion-synth]", s),
+    });
+    const { instance } = await WebAssembly.instantiate(wasmBytes, rt.imports);
+    const exp = instance.exports;
+    rt.bindExports(exp);
+    if (typeof exp.main === "function") exp.main(0, 0n);
+    else if (typeof exp._start === "function") exp._start();
+    exp.synth_init(ctx.sampleRate);
+
+    this._fallbackRt = rt;
+    this._fallbackExp = exp;
+    this._fallbackCachedBuf = null;
+    this.engine = "pion-wasm-fallback";
+
+    const sp = ctx.createScriptProcessor(512, 0, 2);
+    sp.onaudioprocess = (ev) => {
+      const outL = ev.outputBuffer.getChannelData(0);
+      const outR = ev.outputBuffer.getChannelData(1);
+      const frames = outL.length;
+      const rendered = exp.synth_render(frames);
+      const mem = rt.getMemory();
+      if (!mem) return;
+      if (mem.buffer !== this._fallbackCachedBuf) {
+        this._fallbackCachedBuf = mem.buffer;
+        this._fallbackOutL = new Float64Array(mem.buffer, Number(exp.synth_out_left_ptr()), 512);
+        this._fallbackOutR = new Float64Array(mem.buffer, Number(exp.synth_out_right_ptr()), 512);
+      }
+      const n = rendered < frames ? rendered : frames;
+      for (let i = 0; i < n; i++) {
+        outL[i] = this._fallbackOutL[i];
+        outR[i] = this._fallbackOutR[i];
+      }
+    };
+    sp.connect(ctx.destination);
+    this.fallbackNode = sp;
+    this._ready = true;
+    this._syncInitialState();
+  }
+
+  _syncInitialState() {
+    // 1. Master & channel state
+    this._sendImmediate({ type: "master", pct: this.masterPct });
+    for (let ch = 0; ch < 16; ch++) {
+      const c = this.channels[ch];
+      this._sendImmediate({ type: "prog", ch, bank: c.bank, prog: c.program });
+      this._sendImmediate({ type: "vol", ch, pct: c.volPct });
+      if (c.pan !== 0) {
+        this._sendImmediate({ type: "cc", ch, cc: 10, val: Math.round(c.pan * 63 + 64) });
+      }
+      if (c.expression !== 127) {
+        this._sendImmediate({ type: "cc", ch, cc: 11, val: c.expression });
+      }
+      if (c.reverb !== 32) {
+        this._sendImmediate({ type: "cc", ch, cc: 91, val: c.reverb });
+      }
+      if (c.sustain) {
+        this._sendImmediate({ type: "cc", ch, cc: 64, val: 127 });
+      }
+    }
+    // 2. Pending SoundFont2 binary
+    if (this._sf2Raw && !this._sf2Sent) {
+      this._pushSf2ToEngine(this._sf2Raw.bytes, this._sf2Raw.name);
+    }
+    // 3. Flush queued note/control commands
+    const q = this._queue;
+    this._queue = [];
+    for (const msg of q) this._sendImmediate(msg);
+  }
+
+  _pushSf2ToEngine(u8, name) {
+    this._sf2Sent = true;
+    if (this.workletNode) {
+      const copy = u8.slice().buffer;
+      this.workletNode.port.postMessage({ type: "sf2", buffer: copy, name }, [copy]);
+      return;
+    }
+    if (this._fallbackRt && this._fallbackExp) {
+      const ptr = this._fallbackRt.imports.pion_rt.pion_ptr_alloc(BigInt(u8.length));
+      new Uint8Array(this._fallbackRt.getMemory().buffer, Number(ptr), u8.length).set(u8);
+      const presets = this._fallbackExp.synth_load_sf2(ptr, u8.length);
+      this._fallbackCachedBuf = null;
+      if (this.sf2) this.sf2.presets = presets;
+      if (this.onStatus && presets > 0) {
+        this.onStatus(`SF2 ready: ${name} (${presets} presets · Pion WASM)`);
+      }
+    }
+  }
+
+  _send(msg) {
+    if (this._ready) {
+      this._sendImmediate(msg);
+    } else {
+      if (msg.type === "panic") {
+        // Drop queued noteOn/noteOff before panic
+        this._queue = this._queue.filter((m) => m.type !== "on" && m.type !== "off");
+      }
+      if (this._queue.length < 512) this._queue.push(msg);
+    }
+  }
+
+  _sendImmediate(msg) {
+    if (this.workletNode) {
+      this.workletNode.port.postMessage(msg);
+      return;
+    }
+    const exp = this._fallbackExp;
+    if (!exp) return;
+    switch (msg.type) {
+      case "on":
+        exp.synth_note_on(msg.ch | 0, msg.pitch | 0, msg.vel | 0);
+        break;
+      case "off":
+        exp.synth_note_off(msg.ch | 0, msg.pitch | 0);
+        break;
+      case "cc":
+        exp.synth_cc(msg.ch | 0, msg.cc | 0, msg.val | 0);
+        break;
+      case "prog":
+        exp.synth_prog(msg.ch | 0, msg.bank | 0, msg.prog | 0);
+        break;
+      case "vol":
+        exp.synth_track_vol(msg.ch | 0, msg.pct | 0);
+        break;
+      case "master":
+        exp.synth_master_vol(msg.pct | 0);
+        break;
+      case "click":
+        exp.synth_click(msg.accent ? 1 : 0);
+        break;
+      case "panic":
+        exp.synth_panic();
+        break;
+      case "clearSf2":
+        exp.synth_init(this.ctx ? this.ctx.sampleRate : 48000);
+        this._fallbackCachedBuf = null;
+        break;
+      default:
+        break;
+    }
+  }
+
+  loadSoundFont(arrayBuffer, fileName = "Custom.sf2") {
+    const { bytes, presets } = quickValidateSf2(arrayBuffer);
+    this._sf2Raw = { bytes: bytes.slice(), name: fileName, presets };
+    this._sf2Sent = false;
+    this.sf2 = { fileName, presets };
+    if (this._ready) {
+      this._pushSf2ToEngine(this._sf2Raw.bytes, fileName);
+    } else if (this.onStatus) {
+      this.onStatus(`SF2 loaded: ${fileName} (${presets} presets · Pion WASM)`);
+    }
+    return { name: fileName, presets, engine: this.engine };
   }
 
   clearSoundFont() {
+    this._sf2Raw = null;
+    this._sf2Sent = false;
     this.sf2 = null;
-    this.sf2BufferCache.clear();
+    if (this._ready) {
+      this._sendImmediate({ type: "clearSf2" });
+      this._syncInitialState();
+    }
   }
 
   setProgram(channel, bank, program) {
-    const ch = this.channels[channel & 15];
+    const chIdx = channel & 15;
+    const ch = this.channels[chIdx];
     ch.bank = bank & 127;
     ch.program = program & 127;
-    if (this.midiBridge) this.midiBridge.sendOut([0xC0 | (channel & 15), ch.program]);
+    if (this.midiBridge) this.midiBridge.sendOut([0xC0 | chIdx, ch.program]);
+    this._send({ type: "prog", ch: chIdx, bank: chIdx === 9 ? 128 : ch.bank, prog: ch.program });
   }
 
   setChannelVolume(channel, pct) {
-    const ch = this.channels[channel & 15];
-    ch.volume = Math.max(0, Math.min(1.5, pct / 100));
+    const chIdx = channel & 15;
+    const clamped = Math.max(0, Math.min(150, Math.round(pct)));
+    this.channels[chIdx].volPct = clamped;
+    this._send({ type: "vol", ch: chIdx, pct: clamped });
+  }
+
+  setChannelPan(channel, panVal) {
+    const chIdx = channel & 15;
+    const clamped = Math.max(-1, Math.min(1, panVal));
+    this.channels[chIdx].pan = clamped;
+    this._send({ type: "cc", ch: chIdx, cc: 10, val: Math.round(clamped * 63 + 64) });
   }
 
   setMasterVolume(pct) {
-    this.masterGainValue = Math.max(0, Math.min(1.3, (pct / 100) * 0.85));
-    if (this.master && this.ctx) {
-      this.master.gain.setTargetAtTime(this.masterGainValue, this.ctx.currentTime, 0.02);
-    }
+    const clamped = Math.max(0, Math.min(150, Math.round(pct)));
+    this.masterPct = clamped;
+    this._send({ type: "master", pct: clamped });
   }
 
   controlChange(channel, controller, value) {
     const chIdx = channel & 15;
-    if (this.midiBridge) this.midiBridge.sendOut([0xB0 | chIdx, controller & 127, value & 127]);
-    if (controller === 64) {
-      this.setSustain(value >= 64, chIdx);
-    } else if (controller === 7) {
-      this.setChannelVolume(chIdx, Math.round((value / 100) * 100));
-    } else if (controller === 0) {
-      this.channels[chIdx].bank = value & 127;
+    const cc = controller & 127;
+    const v = value & 127;
+    if (this.midiBridge) this.midiBridge.sendOut([0xB0 | chIdx, cc, v]);
+    const ch = this.channels[chIdx];
+    if (cc === 64) {
+      ch.sustain = v >= 64;
+    } else if (cc === 7) {
+      ch.volPct = Math.round((v / 127) * 100);
+    } else if (cc === 10) {
+      ch.pan = (v - 64) / 63;
+    } else if (cc === 11) {
+      ch.expression = v;
+    } else if (cc === 91) {
+      ch.reverb = v;
+    } else if (cc === 0) {
+      ch.bank = v;
     }
+    this._send({ type: "cc", ch: chIdx, cc, val: v });
   }
 
   setSustain(down, channel = 0) {
     const chIdx = channel & 15;
-    const ch = this.channels[chIdx];
-    ch.sustain = !!down;
-    if (!ch.sustain) {
-      for (const key of Array.from(this.sustained)) {
-        if (key.startsWith(`${chIdx}:`)) {
-          this.stopVoiceByKey(key, 0.24);
-          this.sustained.delete(key);
-        }
-      }
-    }
+    const v = down ? 127 : 0;
+    this.channels[chIdx].sustain = !!down;
+    this._send({ type: "cc", ch: chIdx, cc: 64, val: v });
   }
 
   metronomeClick(accent = false) {
-    const ctx = this.ensure();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const env = ctx.createGain();
-    osc.type = "triangle";
-    osc.frequency.setValueAtTime(accent ? 1480 : 980, now);
-    osc.frequency.exponentialRampToValueAtTime(accent ? 740 : 520, now + 0.045);
-    env.gain.setValueAtTime(0.0001, now);
-    env.gain.linearRampToValueAtTime(accent ? 0.28 : 0.16, now + 0.002);
-    env.gain.exponentialRampToValueAtTime(0.0001, now + 0.055);
-    osc.connect(env);
-    env.connect(this.master);
-    osc.start(now);
-    osc.stop(now + 0.065);
-  }
-
-  _trySf2NoteOn(ctx, chIdx, pitch, vel) {
-    if (!this.sf2) return null;
-    const ch = this.channels[chIdx];
-    const bank = chIdx === 9 ? 128 : ch.bank;
-    const preset =
-      this.sf2.presets.get(`${bank}:${ch.program}`) ||
-      this.sf2.presets.get(`0:${ch.program}`) ||
-      this.sf2.presets.get(`0:0`) ||
-      this.sf2.presets.values().next().value;
-    if (!preset) return null;
-
-    const zone =
-      preset.zones.find((z) => pitch >= z.keyLo && pitch <= z.keyHi && vel >= z.velLo && vel <= z.velHi) ||
-      preset.zones.find((z) => pitch >= z.keyLo && pitch <= z.keyHi) ||
-      preset.zones[0];
-    if (!zone) return null;
-    const sh = this.sf2.shdrs[zone.sampleId];
-    if (!sh || sh.end <= sh.start) return null;
-
-    let buf = this.sf2BufferCache.get(zone.sampleId);
-    if (!buf) {
-      const len = sh.end - sh.start;
-      buf = ctx.createBuffer(1, len, sh.sampleRate);
-      buf.copyToChannel(this.sf2.pcm.subarray(sh.start, sh.end), 0);
-      this.sf2BufferCache.set(zone.sampleId, buf);
-    }
-
-    const now = ctx.currentTime;
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    const root = zone.rootKey >= 0 && zone.rootKey <= 127 ? zone.rootKey : sh.originalPitch;
-    const semitones = (pitch - root) + (zone.coarseTune || 0) + ((zone.fineTune || 0) + (sh.pitchCorrection || 0)) / 100;
-    src.playbackRate.setValueAtTime(Math.pow(2, semitones / 12), now);
-    if ((zone.sampleModes & 1) === 1 && sh.loopEnd > sh.loopStart && sh.loopEnd <= sh.end) {
-      src.loop = true;
-      src.loopStart = (sh.loopStart - sh.start) / sh.sampleRate;
-      src.loopEnd = (sh.loopEnd - sh.start) / sh.sampleRate;
-    }
-
-    const v = Math.max(0.08, Math.min(1.0, (vel || 96) / 127));
-    const attenDb = (zone.attenuation || 0) / 10;
-    const amp = 0.42 * Math.pow(v, 1.3) * ch.volume * Math.pow(10, -attenDb / 20);
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = "lowpass";
-    filter.frequency.setValueAtTime(1400 + v * 13500, now);
-
-    const env = ctx.createGain();
-    env.gain.setValueAtTime(0.0001, now);
-    env.gain.linearRampToValueAtTime(amp, now + 0.004);
-
-    const pan = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
-    if (pan) pan.pan.value = Math.max(-0.55, Math.min(0.55, ((pitch - 60) / 44) * 0.55));
-
-    src.connect(filter);
-    filter.connect(env);
-    if (pan) {
-      env.connect(pan);
-      pan.connect(this.master);
-      pan.connect(this.reverb);
-    } else {
-      env.connect(this.master);
-      env.connect(this.reverb);
-    }
-    src.start(now);
-    return { sources: [src], env, releaseSecs: Math.max(0.18, Math.min(1.6, Math.pow(2, (zone.releaseVolEnv || -2400) / 1200))) };
+    this.ensure();
+    this._send({ type: "click", accent: !!accent });
   }
 
   noteOn(pitch, vel, channel = 0) {
     const chIdx = channel & 15;
-    if (this.midiBridge) this.midiBridge.sendOut([0x90 | chIdx, pitch & 127, vel & 127]);
-    const ctx = this.ensure();
-    if (!ctx) return;
-    const key = `${chIdx}:${pitch}`;
-    this.stopVoiceByKey(key, 0.025);
-    this.sustained.delete(key);
-
-    // Prefer loaded SoundFont2 if available
-    const sf2Voice = this._trySf2NoteOn(ctx, chIdx, pitch, vel);
-    if (sf2Voice) {
-      this.active.set(key, sf2Voice);
-      return;
-    }
-
-    // Fallback: 16-channel GM-family Web Audio synthesizer
-    const ch = this.channels[chIdx];
-    const fam = chIdx === 9 ? 14 : Math.floor((ch.program & 127) / 8);
-    const now = ctx.currentTime;
-    const freq = midiToHz(pitch);
-    const v = Math.max(0.08, Math.min(1.0, (vel || 96) / 127));
-    const amp = 0.24 * Math.pow(v, 1.35) * ch.volume * Math.max(0.45, 1.15 - (pitch - 21) / 110);
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = "lowpass";
-    const bright = Math.min(13000, freq * (fam === 5 || fam === 6 || fam === 11 ? 3.2 : 2.6 + v * 6.5));
-    filter.frequency.setValueAtTime(bright, now);
-    filter.frequency.exponentialRampToValueAtTime(Math.max(240, freq * 1.65), now + 1.8);
-    filter.Q.value = fam === 10 ? 2.4 : 0.7;
-
-    const pan = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
-    if (pan) pan.pan.value = Math.max(-0.55, Math.min(0.55, ((pitch - 60) / 44) * 0.55));
-
-    const env = ctx.createGain();
-    const atk = fam === 5 || fam === 6 || fam === 11 ? 0.085 : 0.006;
-    env.gain.setValueAtTime(0.0001, now);
-    env.gain.linearRampToValueAtTime(amp, now + atk);
-    const decayTime = fam === 2 || fam === 5 || fam === 6 || fam === 11 ? 8.0 : Math.max(1.2, 5.2 - (pitch - 21) * 0.042);
-    env.gain.exponentialRampToValueAtTime(Math.max(0.0008, amp * (fam === 2 || fam === 5 ? 0.62 : 0.14)), now + decayTime);
-
-    const o1 = ctx.createOscillator();
-    o1.type = fam === 5 || fam === 6 || fam === 7 || fam === 10 ? "sawtooth" : fam === 2 ? "sine" : "triangle";
-    o1.frequency.setValueAtTime(freq, now);
-
-    const o2 = ctx.createOscillator();
-    o2.type = fam === 0 || fam === 1 ? "sawtooth" : "triangle";
-    o2.frequency.setValueAtTime(freq * (fam === 5 || fam === 6 ? 1.004 : 1.0014), now);
-    const g2 = ctx.createGain();
-    g2.gain.value = fam === 5 || fam === 6 ? 0.36 : 0.22;
-
-    const o3 = ctx.createOscillator();
-    o3.type = "sine";
-    o3.frequency.setValueAtTime(freq * (fam === 2 ? 4.0 : 2.0), now);
-    const g3 = ctx.createGain();
-    g3.gain.setValueAtTime(0.26 * v, now);
-    g3.gain.exponentialRampToValueAtTime(fam === 2 ? 0.14 : 0.015, now + 0.65);
-
-    o1.connect(filter);
-    o2.connect(g2); g2.connect(filter);
-    o3.connect(g3); g3.connect(filter);
-
-    filter.connect(env);
-    if (pan) {
-      env.connect(pan);
-      pan.connect(this.master);
-      pan.connect(this.reverb);
-    } else {
-      env.connect(this.master);
-      env.connect(this.reverb);
-    }
-
-    o1.start(now); o2.start(now); o3.start(now);
-    this.active.set(key, {
-      sources: [o1, o2, o3],
-      env,
-      releaseSecs: fam === 5 || fam === 6 || fam === 11 ? 0.48 : 0.22,
-    });
+    const p = pitch & 127;
+    const v = Math.max(0, Math.min(127, vel ?? 96));
+    if (this.midiBridge) this.midiBridge.sendOut([0x90 | chIdx, p, v]);
+    this.ensure();
+    this._send({ type: "on", ch: chIdx, pitch: p, vel: v });
   }
 
   noteOff(pitch, channel = 0) {
     const chIdx = channel & 15;
-    if (this.midiBridge) this.midiBridge.sendOut([0x80 | chIdx, pitch & 127, 0]);
-    const key = `${chIdx}:${pitch}`;
-    if (this.channels[chIdx].sustain) {
-      if (this.active.has(key)) this.sustained.add(key);
-      return;
-    }
-    this.stopVoiceByKey(key);
+    const p = pitch & 127;
+    if (this.midiBridge) this.midiBridge.sendOut([0x80 | chIdx, p, 0]);
+    this._send({ type: "off", ch: chIdx, pitch: p });
   }
 
   panic() {
@@ -606,23 +509,7 @@ export class MujicaPianoSynth {
       this.channels[i].sustain = false;
       if (this.midiBridge) this.midiBridge.sendOut([0xB0 | i, 123, 0]);
     }
-    this.sustained.clear();
-    for (const key of Array.from(this.active.keys())) this.stopVoiceByKey(key, 0.05);
-  }
-
-  stopVoiceByKey(key, relOverride = null) {
-    const voice = this.active.get(key);
-    if (!voice || !this.ctx) return;
-    this.active.delete(key);
-    const rel = relOverride != null ? relOverride : (voice.releaseSecs || 0.22);
-    const now = this.ctx.currentTime;
-    try {
-      voice.env.gain.cancelScheduledValues(now);
-      voice.env.gain.setValueAtTime(Math.max(0.0001, voice.env.gain.value), now);
-      voice.env.gain.exponentialRampToValueAtTime(0.0001, now + rel);
-      const stopAt = now + rel + 0.03;
-      for (const s of voice.sources) s.stop(stopAt);
-    } catch {}
+    this._send({ type: "panic" });
   }
 
   handleLog(line) {

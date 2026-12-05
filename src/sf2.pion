@@ -1,0 +1,669 @@
+// Pure-Pion SoundFont2 (.sf2) RIFF/sfbk binary parser and preset/instrument zone resolver.
+// Zero external dependencies; keeps the 16-bit LE PCM sample pool directly in the source Bytes
+// for instant O(1) loading and compact WASM linear memory footprint.
+
+pub struct Sf2Sample {
+  pub name : String
+  pub start : Int
+  pub end : Int
+  pub loop_start : Int
+  pub loop_end : Int
+  pub sample_rate : Int
+  pub original_pitch : Int
+  pub pitch_correction : Int
+  pub sample_type : Int
+}
+
+pub struct Sf2Zone {
+  pub key_lo : Int
+  pub key_hi : Int
+  pub vel_lo : Int
+  pub vel_hi : Int
+  pub sample_idx : Int
+  pub sample_start : Int
+  pub sample_end : Int
+  pub loop_start : Int
+  pub loop_end : Int
+  pub loop_mode : Int       // 0 = none, 1 = continuous, 3 = loop during sustain
+  pub root_key : Int        // -1 = use sample.original_pitch
+  pub coarse_tune : Int     // semitones
+  pub fine_tune : Int       // cents
+  pub attenuation : Double  // centibels (0 = full, 100 = -10 dB)
+  pub pan : Double          // -1.0 .. 1.0
+  pub attack_s : Double
+  pub hold_s : Double
+  pub decay_s : Double
+  pub sustain_level : Double // 0.0 .. 1.0
+  pub release_s : Double
+  pub filter_hz : Double
+  pub reverb_send : Double  // 0.0 .. 1.0
+}
+
+pub struct Sf2Preset {
+  pub name : String
+  pub program : Int
+  pub bank : Int
+  pub zones : Array[Sf2Zone]
+}
+
+pub struct Sf2Bank {
+  pub data : Bytes
+  pub smpl_offset : Int
+  pub smpl_samples : Int
+  pub samples : Array[Sf2Sample]
+  pub presets : Array[Sf2Preset]
+}
+
+// ---- Little-endian binary readers ----
+
+fn rd_u16(b : Bytes, off : Int) -> Int {
+  b[off].to_int() | (b[off + 1].to_int() << 8)
+}
+
+fn rd_i16(b : Bytes, off : Int) -> Int {
+  let u = rd_u16(b, off)
+  if u >= 32768 { u - 65536 } else { u }
+}
+
+fn rd_i8(b : Bytes, off : Int) -> Int {
+  let u = b[off].to_int()
+  if u >= 128 { u - 256 } else { u }
+}
+
+fn rd_u32(b : Bytes, off : Int) -> Int {
+  b[off].to_int() |
+  (b[off + 1].to_int() << 8) |
+  (b[off + 2].to_int() << 16) |
+  (b[off + 3].to_int() << 24)
+}
+
+fn rd_fourcc(b : Bytes, off : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < 4 && off + i < b.length() {
+    sb.write_byte(b[off + i])
+    i += 1
+  }
+  sb.to_string()
+}
+
+fn rd_cstr(b : Bytes, off : Int, max_len : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < max_len && off + i < b.length() {
+    let ch = b[off + i].to_int()
+    if ch == 0 { break }
+    if ch >= 32 && ch < 127 {
+      sb.write_byte(b[off + i])
+    }
+    i += 1
+  }
+  sb.to_string()
+}
+
+fn clamp_d(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn tc_to_secs(tc : Int, fallback : Double, min_v : Double, max_v : Double) -> Double {
+  if tc <= -12000 {
+    return min_v
+  }
+  let v = (2.0).pow(tc.to_double() / 1200.0)
+  if v < min_v {
+    min_v
+  } else if v > max_v {
+    max_v
+  } else {
+    v
+  }
+}
+
+fn cents_to_hz(cents : Int) -> Double {
+  let hz = 8.176 * (2.0).pow(cents.to_double() / 1200.0)
+  clamp_d(hz, 40.0, 20000.0)
+}
+
+// ---- Intermediate raw generator accumulator for a zone ----
+
+struct RawGenBag {
+  mut key_lo : Int
+  mut key_hi : Int
+  mut vel_lo : Int
+  mut vel_hi : Int
+  mut has_key_range : Bool
+  mut has_vel_range : Bool
+  mut inst_id : Int
+  mut sample_id : Int
+  mut loop_mode : Int
+  mut root_key : Int
+  mut coarse_tune : Int
+  mut fine_tune : Int
+  mut attenuation : Int
+  mut pan : Int
+  mut filter_fc : Int
+  mut has_filter_fc : Bool
+  mut atk_tc : Int
+  mut has_atk : Bool
+  mut hold_tc : Int
+  mut has_hold : Bool
+  mut dec_tc : Int
+  mut has_dec : Bool
+  mut sus_cb : Int
+  mut has_sus : Bool
+  mut rel_tc : Int
+  mut has_rel : Bool
+  mut rev_send : Int
+  mut start_off : Int
+  mut end_off : Int
+  mut loop_start_off : Int
+  mut loop_end_off : Int
+  mut start_coarse : Int
+  mut end_coarse : Int
+  mut loop_start_coarse : Int
+  mut loop_end_coarse : Int
+}
+
+fn raw_gen_default() -> RawGenBag {
+  RawGenBag::{
+    key_lo: 0,
+    key_hi: 127,
+    vel_lo: 0,
+    vel_hi: 127,
+    has_key_range: false,
+    has_vel_range: false,
+    inst_id: -1,
+    sample_id: -1,
+    loop_mode: 0,
+    root_key: -1,
+    coarse_tune: 0,
+    fine_tune: 0,
+    attenuation: 0,
+    pan: 0,
+    filter_fc: 13500,
+    has_filter_fc: false,
+    atk_tc: -12000,
+    has_atk: false,
+    hold_tc: -12000,
+    has_hold: false,
+    dec_tc: -12000,
+    has_dec: false,
+    sus_cb: 0,
+    has_sus: false,
+    rel_tc: -12000,
+    has_rel: false,
+    rev_send: 0,
+    start_off: 0,
+    end_off: 0,
+    loop_start_off: 0,
+    loop_end_off: 0,
+    start_coarse: 0,
+    end_coarse: 0,
+    loop_start_coarse: 0,
+    loop_end_coarse: 0,
+  }
+}
+
+fn clone_raw_bag(src : RawGenBag) -> RawGenBag {
+  RawGenBag::{
+    key_lo: src.key_lo,
+    key_hi: src.key_hi,
+    vel_lo: src.vel_lo,
+    vel_hi: src.vel_hi,
+    has_key_range: src.has_key_range,
+    has_vel_range: src.has_vel_range,
+    inst_id: src.inst_id,
+    sample_id: src.sample_id,
+    loop_mode: src.loop_mode,
+    root_key: src.root_key,
+    coarse_tune: src.coarse_tune,
+    fine_tune: src.fine_tune,
+    attenuation: src.attenuation,
+    pan: src.pan,
+    filter_fc: src.filter_fc,
+    has_filter_fc: src.has_filter_fc,
+    atk_tc: src.atk_tc,
+    has_atk: src.has_atk,
+    hold_tc: src.hold_tc,
+    has_hold: src.has_hold,
+    dec_tc: src.dec_tc,
+    has_dec: src.has_dec,
+    sus_cb: src.sus_cb,
+    has_sus: src.has_sus,
+    rel_tc: src.rel_tc,
+    has_rel: src.has_rel,
+    rev_send: src.rev_send,
+    start_off: src.start_off,
+    end_off: src.end_off,
+    loop_start_off: src.loop_start_off,
+    loop_end_off: src.loop_end_off,
+    start_coarse: src.start_coarse,
+    end_coarse: src.end_coarse,
+    loop_start_coarse: src.loop_start_coarse,
+    loop_end_coarse: src.loop_end_coarse,
+  }
+}
+
+fn apply_gen_op(bag : RawGenBag, op : Int, u16_val : Int) -> Unit {
+  let s16 = if u16_val >= 32768 { u16_val - 65536 } else { u16_val }
+  if op == 0 {
+    bag.start_off = s16
+  } else if op == 1 {
+    bag.end_off = s16
+  } else if op == 2 {
+    bag.loop_start_off = s16
+  } else if op == 3 {
+    bag.loop_end_off = s16
+  } else if op == 4 {
+    bag.start_coarse = s16
+  } else if op == 8 {
+    bag.filter_fc = s16
+    bag.has_filter_fc = true
+  } else if op == 12 {
+    bag.end_coarse = s16
+  } else if op == 16 {
+    bag.rev_send = s16
+  } else if op == 17 {
+    bag.pan = s16
+  } else if op == 34 {
+    bag.atk_tc = s16
+    bag.has_atk = true
+  } else if op == 35 {
+    bag.hold_tc = s16
+    bag.has_hold = true
+  } else if op == 36 {
+    bag.dec_tc = s16
+    bag.has_dec = true
+  } else if op == 37 {
+    bag.sus_cb = s16
+    bag.has_sus = true
+  } else if op == 38 {
+    bag.rel_tc = s16
+    bag.has_rel = true
+  } else if op == 41 {
+    bag.inst_id = u16_val
+  } else if op == 43 {
+    bag.key_lo = u16_val & 0xFF
+    bag.key_hi = (u16_val >> 8) & 0xFF
+    bag.has_key_range = true
+  } else if op == 44 {
+    bag.vel_lo = u16_val & 0xFF
+    bag.vel_hi = (u16_val >> 8) & 0xFF
+    bag.has_vel_range = true
+  } else if op == 45 {
+    bag.loop_start_coarse = s16
+  } else if op == 48 {
+    bag.attenuation = s16
+  } else if op == 50 {
+    bag.loop_end_coarse = s16
+  } else if op == 51 {
+    bag.coarse_tune = s16
+  } else if op == 52 {
+    bag.fine_tune = s16
+  } else if op == 53 {
+    bag.sample_id = u16_val
+  } else if op == 54 {
+    bag.loop_mode = u16_val & 3
+  } else if op == 58 {
+    bag.root_key = s16
+  }
+}
+
+fn read_gen_bag(
+  b : Bytes,
+  gen_off : Int,
+  gen_count : Int,
+  g0 : Int,
+  g1 : Int,
+  base : Option[RawGenBag],
+) -> RawGenBag {
+  let bag = match base {
+    Some(g) => clone_raw_bag(g)
+    None => raw_gen_default()
+  }
+  let mut gi = g0
+  while gi < g1 && gi < gen_count {
+    let off = gen_off + gi * 4
+    let op = rd_u16(b, off)
+    let raw_v = rd_u16(b, off + 2)
+    apply_gen_op(bag, op, raw_v)
+    gi += 1
+  }
+  bag
+}
+
+struct InstDef {
+  zones : Array[RawGenBag]
+}
+
+/// Parse a SoundFont2 (.sf2) binary buffer into a structured `Sf2Bank`.
+/// Returns `None` if the RIFF/sfbk structure or required subchunks are invalid.
+pub fn parse_sf2(data : Bytes) -> Option[Sf2Bank] {
+  let n = data.length()
+  if n < 64 {
+    return None
+  }
+  if rd_fourcc(data, 0) != "RIFF" || rd_fourcc(data, 8) != "sfbk" {
+    return None
+  }
+
+  let mut smpl_off = -1
+  let mut smpl_len = 0
+  let mut phdr_off = -1
+  let mut phdr_len = 0
+  let mut pbag_off = -1
+  let mut pbag_len = 0
+  let mut pgen_off = -1
+  let mut pgen_len = 0
+  let mut inst_off = -1
+  let mut inst_len = 0
+  let mut ibag_off = -1
+  let mut ibag_len = 0
+  let mut igen_off = -1
+  let mut igen_len = 0
+  let mut shdr_off = -1
+  let mut shdr_len = 0
+
+  let mut pos = 12
+  while pos + 8 <= n {
+    let id = rd_fourcc(data, pos)
+    let sz = rd_u32(data, pos + 4)
+    let body = pos + 8
+    if sz < 0 || body + sz > n {
+      break
+    }
+    if id == "LIST" && sz >= 4 {
+      let list_type = rd_fourcc(data, body)
+      let mut sp = body + 4
+      let list_end = body + sz
+      while sp + 8 <= list_end {
+        let sid = rd_fourcc(data, sp)
+        let ssz = rd_u32(data, sp + 4)
+        let sbody = sp + 8
+        if ssz < 0 || sbody + ssz > list_end {
+          break
+        }
+        if list_type == "sdta" && sid == "smpl" {
+          smpl_off = sbody
+          smpl_len = ssz
+        } else if list_type == "pdta" {
+          if sid == "phdr" { phdr_off = sbody; phdr_len = ssz }
+          else if sid == "pbag" { pbag_off = sbody; pbag_len = ssz }
+          else if sid == "pgen" { pgen_off = sbody; pgen_len = ssz }
+          else if sid == "inst" { inst_off = sbody; inst_len = ssz }
+          else if sid == "ibag" { ibag_off = sbody; ibag_len = ssz }
+          else if sid == "igen" { igen_off = sbody; igen_len = ssz }
+          else if sid == "shdr" { shdr_off = sbody; shdr_len = ssz }
+        }
+        sp = sbody + ssz + (ssz & 1)
+      }
+    }
+    pos = body + sz + (sz & 1)
+  }
+
+  if smpl_off < 0 || smpl_len < 4 || phdr_off < 0 || pbag_off < 0 || pgen_off < 0 ||
+     inst_off < 0 || ibag_off < 0 || igen_off < 0 || shdr_off < 0 {
+    return None
+  }
+
+  let smpl_samples = smpl_len / 2
+
+  // 1. Parse sample headers (shdr: 46 bytes per record, last is EOS sentinel)
+  let shdr_count = (shdr_len / 46) - 1
+  let samples : Array[Sf2Sample] = []
+  let mut si = 0
+  while si < shdr_count {
+    let o = shdr_off + si * 46
+    let mut s_start = rd_u32(data, o + 20)
+    let mut s_end = rd_u32(data, o + 24)
+    let mut s_ls = rd_u32(data, o + 28)
+    let mut s_le = rd_u32(data, o + 32)
+    let mut sr = rd_u32(data, o + 36)
+    let orig_pitch = data[o + 40].to_int()
+    let pitch_corr = rd_i8(data, o + 41)
+    let stype = rd_u16(data, o + 44)
+    if sr < 4000 || sr > 192000 { sr = 44100 }
+    if s_start < 0 { s_start = 0 }
+    if s_end > smpl_samples { s_end = smpl_samples }
+    if s_ls < s_start { s_ls = s_start }
+    if s_le > s_end { s_le = s_end }
+    samples.push(Sf2Sample::{
+      name: rd_cstr(data, o, 20),
+      start: s_start,
+      end: s_end,
+      loop_start: s_ls,
+      loop_end: s_le,
+      sample_rate: sr,
+      original_pitch: if orig_pitch <= 127 { orig_pitch } else { 60 },
+      pitch_correction: pitch_corr,
+      sample_type: stype,
+    })
+    si += 1
+  }
+
+  // 2. Parse bag index arrays
+  let ibag_count = ibag_len / 4
+  let ibag_gen : Array[Int] = []
+  let mut i = 0
+  while i < ibag_count {
+    ibag_gen.push(rd_u16(data, ibag_off + i * 4))
+    i += 1
+  }
+  let igen_count = igen_len / 4
+
+  let pbag_count = pbag_len / 4
+  let pbag_gen : Array[Int] = []
+  i = 0
+  while i < pbag_count {
+    pbag_gen.push(rd_u16(data, pbag_off + i * 4))
+    i += 1
+  }
+  let pgen_count = pgen_len / 4
+
+  // 3. Parse instruments (inst: 22 bytes per record, last is EOI sentinel)
+  let inst_count = (inst_len / 22) - 1
+  let instruments : Array[InstDef] = []
+  let mut ii = 0
+  while ii < inst_count {
+    let o = inst_off + ii * 22
+    let b0 = rd_u16(data, o + 20)
+    let b1 = rd_u16(data, o + 22 + 20)
+    let mut global_bag : Option[RawGenBag] = None
+    let izones : Array[RawGenBag] = []
+    let mut bi = b0
+    while bi < b1 && bi + 1 < ibag_count {
+      let g0 = ibag_gen[bi]
+      let g1 = ibag_gen[bi + 1]
+      if bi == b0 {
+        let probe = read_gen_bag(data, igen_off, igen_count, g0, g1, None)
+        if probe.sample_id < 0 {
+          global_bag = Some(probe)
+        } else {
+          izones.push(probe)
+        }
+      } else {
+        let z = read_gen_bag(data, igen_off, igen_count, g0, g1, global_bag)
+        if z.sample_id >= 0 && z.sample_id < samples.length() {
+          izones.push(z)
+        }
+      }
+      bi += 1
+    }
+    instruments.push(InstDef::{ zones: izones })
+    ii += 1
+  }
+
+  // 4. Parse presets (phdr: 38 bytes per record, last is EOP sentinel)
+  //    Pre-flatten preset + instrument zones so `note_on` does zero allocation.
+  let phdr_count = (phdr_len / 38) - 1
+  let presets : Array[Sf2Preset] = []
+  let mut pi = 0
+  while pi < phdr_count {
+    let o = phdr_off + pi * 38
+    let pname = rd_cstr(data, o, 20)
+    let p_prog = rd_u16(data, o + 20)
+    let p_bank = rd_u16(data, o + 22)
+    let b0 = rd_u16(data, o + 24)
+    let b1 = rd_u16(data, o + 38 + 24)
+
+    let mut p_global : Option[RawGenBag] = None
+    let flat_zones : Array[Sf2Zone] = []
+
+    let mut bi = b0
+    while bi < b1 && bi + 1 < pbag_count {
+      let g0 = pbag_gen[bi]
+      let g1 = pbag_gen[bi + 1]
+      let pz = if bi == b0 {
+        let probe = read_gen_bag(data, pgen_off, pgen_count, g0, g1, None)
+        if probe.inst_id < 0 {
+          p_global = Some(probe)
+          probe
+        } else {
+          probe
+        }
+      } else {
+        read_gen_bag(data, pgen_off, pgen_count, g0, g1, p_global)
+      }
+
+      if pz.inst_id >= 0 && pz.inst_id < instruments.length() {
+        let inst = instruments[pz.inst_id]
+        let mut izi = 0
+        while izi < inst.zones.length() {
+          let iz = inst.zones[izi]
+          if iz.sample_id >= 0 && iz.sample_id < samples.length() {
+            // Intersect preset key/vel ranges with instrument zone key/vel ranges
+            let klo = if pz.has_key_range && pz.key_lo > iz.key_lo { pz.key_lo } else { iz.key_lo }
+            let khi = if pz.has_key_range && pz.key_hi < iz.key_hi { pz.key_hi } else { iz.key_hi }
+            let vlo = if pz.has_vel_range && pz.vel_lo > iz.vel_lo { pz.vel_lo } else { iz.vel_lo }
+            let vhi = if pz.has_vel_range && pz.vel_hi < iz.vel_hi { pz.vel_hi } else { iz.vel_hi }
+            if klo <= khi && vlo <= vhi {
+              // Additive preset-level relative generators per SF2 2.01 spec
+              let coarse = iz.coarse_tune + pz.coarse_tune
+              let fine = iz.fine_tune + pz.fine_tune
+              let atten = iz.attenuation + pz.attenuation
+              let pan_raw = iz.pan + pz.pan
+              let rev_raw = iz.rev_send + pz.rev_send
+
+              let atk_tc = (if iz.has_atk { iz.atk_tc } else { -12000 }) + (if pz.has_atk { pz.atk_tc } else { 0 })
+              let hold_tc = (if iz.has_hold { iz.hold_tc } else { -12000 }) + (if pz.has_hold { pz.hold_tc } else { 0 })
+              let dec_tc = (if iz.has_dec { iz.dec_tc } else { -12000 }) + (if pz.has_dec { pz.dec_tc } else { 0 })
+              let sus_cb = (if iz.has_sus { iz.sus_cb } else { 0 }) + (if pz.has_sus { pz.sus_cb } else { 0 })
+              let rel_tc = (if iz.has_rel { iz.rel_tc } else { -12000 }) + (if pz.has_rel { pz.rel_tc } else { 0 })
+              let filter_fc = (if iz.has_filter_fc { iz.filter_fc } else { 13500 }) + (if pz.has_filter_fc { pz.filter_fc } else { 0 })
+
+              let atk_s = if iz.has_atk || pz.has_atk { tc_to_secs(atk_tc, 0.002, 0.001, 10.0) } else { 0.002 }
+              let hold_s = if iz.has_hold || pz.has_hold { tc_to_secs(hold_tc, 0.0, 0.0, 10.0) } else { 0.0 }
+              let dec_s = if iz.has_dec || pz.has_dec { tc_to_secs(dec_tc, 2.2, 0.005, 30.0) } else { 2.2 }
+              let rel_s = if iz.has_rel || pz.has_rel { tc_to_secs(rel_tc, 0.25, 0.015, 12.0) } else { 0.25 }
+              let clamped_sus = clamp_d(sus_cb.to_double(), 0.0, 1000.0)
+              let sus_lvl = if clamped_sus >= 960.0 {
+                0.0005
+              } else {
+                (10.0).pow(-clamped_sus / 200.0)
+              }
+              let filt_hz = if iz.has_filter_fc || pz.has_filter_fc {
+                cents_to_hz(filter_fc)
+              } else {
+                20000.0
+              }
+
+              let smp = samples[iz.sample_id]
+              let mut z_start = smp.start + iz.start_off + iz.start_coarse * 32768
+              let mut z_end = smp.end + iz.end_off + iz.end_coarse * 32768
+              let mut z_ls = smp.loop_start + iz.loop_start_off + iz.loop_start_coarse * 32768
+              let mut z_le = smp.loop_end + iz.loop_end_off + iz.loop_end_coarse * 32768
+              if z_start < 0 { z_start = 0 }
+              if z_end > smpl_samples { z_end = smpl_samples }
+              if z_end <= z_start { z_start = smp.start; z_end = smp.end }
+              if z_ls < z_start { z_ls = z_start }
+              if z_le > z_end { z_le = z_end }
+
+              flat_zones.push(Sf2Zone::{
+                key_lo: klo,
+                key_hi: khi,
+                vel_lo: vlo,
+                vel_hi: vhi,
+                sample_idx: iz.sample_id,
+                sample_start: z_start,
+                sample_end: z_end,
+                loop_start: z_ls,
+                loop_end: z_le,
+                loop_mode: iz.loop_mode,
+                root_key: iz.root_key,
+                coarse_tune: coarse,
+                fine_tune: fine,
+                attenuation: clamp_d(atten.to_double(), 0.0, 1440.0),
+                pan: clamp_d(pan_raw.to_double() / 500.0, -1.0, 1.0),
+                attack_s: atk_s,
+                hold_s: hold_s,
+                decay_s: dec_s,
+                sustain_level: sus_lvl,
+                release_s: rel_s,
+                filter_hz: filt_hz,
+                reverb_send: clamp_d(rev_raw.to_double() / 1000.0, 0.0, 1.0),
+              })
+            }
+          }
+          izi += 1
+        }
+      }
+      bi += 1
+    }
+
+    presets.push(Sf2Preset::{
+      name: pname,
+      program: p_prog,
+      bank: p_bank,
+      zones: flat_zones,
+    })
+    pi += 1
+  }
+
+  if presets.length() == 0 || samples.length() == 0 {
+    return None
+  }
+
+  Some(Sf2Bank::{
+    data,
+    smpl_offset: smpl_off,
+    smpl_samples,
+    samples,
+    presets,
+  })
+}
+
+/// Find the best matching preset index for `(bank, program)` with GM fallbacks.
+pub fn sf2_find_preset(bank : Sf2Bank, bank_num : Int, program : Int) -> Int {
+  let n = bank.presets.length()
+  if n == 0 { return -1 }
+  // 1. Exact (bank, program)
+  let mut i = 0
+  while i < n {
+    let p = bank.presets[i]
+    if p.bank == bank_num && p.program == program {
+      return i
+    }
+    i += 1
+  }
+  // 2. Fallback to bank 0 with same program
+  if bank_num != 0 {
+    i = 0
+    while i < n {
+      let p = bank.presets[i]
+      if p.bank == 0 && p.program == program {
+        return i
+      }
+      i += 1
+    }
+  }
+  // 3. Fallback to Acoustic Grand Piano (0, 0)
+  i = 0
+  while i < n {
+    let p = bank.presets[i]
+    if p.bank == 0 && p.program == 0 {
+      return i
+    }
+    i += 1
+  }
+  0
+}
