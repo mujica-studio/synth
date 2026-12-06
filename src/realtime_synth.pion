@@ -922,6 +922,26 @@ pub fn RealtimeSynth::control_change(self : RealtimeSynth, ch : Int, cc : Int, v
   } else if cc == 91 {
     c.reverb = rt_clamp(cc_val.to_double() / 127.0, 0.0, 1.0)
     self.refresh_channel_voices(ch)
+  } else if cc == 121 {
+    // MIDI Reset All Controllers: restore default channel volume, expression, pan, reverb, and sustain
+    c.volume = 1.0
+    c.expression = 1.0
+    c.pan = 0.0
+    c.reverb = 0.25
+    let was_down = c.sustain
+    c.sustain = false
+    self.refresh_channel_voices(ch)
+    if was_down {
+      let mut i = 0
+      while i < max_voices {
+        let v = self.voices[i]
+        if v.active && v.channel == ch && v.sustained && !v.held {
+          v.sustained = false
+          v.env_stage = 5
+        }
+        i += 1
+      }
+    }
   } else if cc == 120 || cc == 123 {
     self.all_notes_off()
   }

@@ -134,6 +134,8 @@ export class MujicaPianoSynth {
     this.ctx = null;
     this.workletNode = null;
     this.fallbackNode = null;
+    this.masterNode = null;
+    this._iosUnlocked = false;
     this._fallbackRt = null;
     this._fallbackExp = null;
     this._fallbackCachedBuf = null;
@@ -155,6 +157,7 @@ export class MujicaPianoSynth {
       bank: i === 9 ? 128 : 0,
       program: 0,
       volPct: 100,
+      ccVol: 127,
       pan: 0.0,
       expression: 127,
       reverb: 32,
@@ -184,9 +187,31 @@ export class MujicaPianoSynth {
     return this._wasmBytesPromise;
   }
 
+  _kickAudioSession(ctx) {
+    if (!ctx) return;
+    // Resume both standard "suspended" and iOS Safari's non-standard "interrupted" state
+    if (ctx.state !== "running" && ctx.state !== "closed") {
+      try {
+        const p = ctx.resume();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      } catch {}
+    }
+    // Kick iOS Safari hardware audio session synchronously inside the user gesture
+    if (!this._iosUnlocked && typeof ctx.createBuffer === "function" && typeof ctx.createBufferSource === "function") {
+      try {
+        const buf = ctx.createBuffer(1, 1, ctx.sampleRate || 44100);
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.masterNode || ctx.destination);
+        src.start(0);
+        this._iosUnlocked = true;
+      } catch {}
+    }
+  }
+
   ensure() {
     if (this.ctx) {
-      if (this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
+      this._kickAudioSession(this.ctx);
       if (!this._ready && !this._booting) this._bootAudioEngine(this.ctx);
       return this.ctx;
     }
@@ -194,6 +219,16 @@ export class MujicaPianoSynth {
     if (!AC) return null;
     const ctx = new AC({ latencyHint: "interactive" });
     this.ctx = ctx;
+    // Keep a live GainNode attached synchronously during the user gesture
+    if (typeof ctx.createGain === "function") {
+      try {
+        const master = ctx.createGain();
+        master.gain.value = 1.0;
+        master.connect(ctx.destination);
+        this.masterNode = master;
+      } catch {}
+    }
+    this._kickAudioSession(ctx);
     this._bootAudioEngine(ctx);
     return ctx;
   }
@@ -208,6 +243,10 @@ export class MujicaPianoSynth {
           await this._startWorklet(ctx, wasmBytes);
           return;
         } catch (workletErr) {
+          if (this.workletNode) {
+            try { this.workletNode.disconnect(); } catch {}
+            this.workletNode = null;
+          }
           console.warn("Pion AudioWorklet unavailable, falling back to main-thread Pion WASM:", workletErr);
         }
       }
@@ -227,7 +266,7 @@ export class MujicaPianoSynth {
       numberOfOutputs: 1,
       outputChannelCount: [2],
     });
-    node.connect(ctx.destination);
+    node.connect(this.masterNode || ctx.destination);
     this.workletNode = node;
     this.engine = "pion-wasm-worklet";
 
@@ -294,7 +333,7 @@ export class MujicaPianoSynth {
         outR[i] = this._fallbackOutR[i];
       }
     };
-    sp.connect(ctx.destination);
+    sp.connect(this.masterNode || ctx.destination);
     this.fallbackNode = sp;
     this._ready = true;
     this._syncInitialState();
@@ -307,6 +346,9 @@ export class MujicaPianoSynth {
       const c = this.channels[ch];
       this._sendImmediate({ type: "prog", ch, bank: c.bank, prog: c.program });
       this._sendImmediate({ type: "vol", ch, pct: c.volPct });
+      if (c.ccVol !== 127) {
+        this._sendImmediate({ type: "cc", ch, cc: 7, val: c.ccVol });
+      }
       if (c.pan !== 0) {
         this._sendImmediate({ type: "cc", ch, cc: 10, val: Math.round(c.pan * 63 + 64) });
       }
@@ -463,7 +505,7 @@ export class MujicaPianoSynth {
     if (cc === 64) {
       ch.sustain = v >= 64;
     } else if (cc === 7) {
-      ch.volPct = Math.round((v / 127) * 100);
+      ch.ccVol = v;
     } else if (cc === 10) {
       ch.pan = (v - 64) / 63;
     } else if (cc === 11) {
@@ -472,6 +514,12 @@ export class MujicaPianoSynth {
       ch.reverb = v;
     } else if (cc === 0) {
       ch.bank = v;
+    } else if (cc === 121) {
+      ch.ccVol = 127;
+      ch.pan = 0.0;
+      ch.expression = 127;
+      ch.reverb = 32;
+      ch.sustain = false;
     }
     this._send({ type: "cc", ch: chIdx, cc, val: v });
   }

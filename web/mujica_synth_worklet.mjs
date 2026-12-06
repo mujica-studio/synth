@@ -87,19 +87,26 @@ class MujicaPionSynthProcessor extends AudioWorkletProcessor {
   }
 
   _loadSf2(buffer, name) {
-    const u8 = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-    if (u8.length < 64) {
-      this.port.postMessage({ type: "sf2Loaded", name, presets: 0 });
-      return;
+    try {
+      const u8 = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+      if (u8.length < 64) {
+        this.port.postMessage({ type: "sf2Loaded", name, presets: 0 });
+        return;
+      }
+      const ptr = this._rt.imports.pion_rt.pion_ptr_alloc(BigInt(u8.length));
+      const mem = this._rt.getMemory();
+      new Uint8Array(mem.buffer, Number(ptr), u8.length).set(u8);
+      const presets = this._exp.synth_load_sf2(ptr, u8.length);
+      // Memory may have grown during SF2 allocation -> refresh Float64Array views
+      this._cachedBuf = null;
+      this._refreshViews();
+      this.port.postMessage({ type: "sf2Loaded", name, presets });
+    } catch (err) {
+      this.port.postMessage({
+        type: "error",
+        message: `SF2 load failed (${name}): ${err && err.message ? err.message : String(err)}`,
+      });
     }
-    const ptr = this._rt.imports.pion_rt.pion_ptr_alloc(BigInt(u8.length));
-    const mem = this._rt.getMemory();
-    new Uint8Array(mem.buffer, Number(ptr), u8.length).set(u8);
-    const presets = this._exp.synth_load_sf2(ptr, u8.length);
-    // Memory may have grown during SF2 allocation -> refresh Float64Array views
-    this._cachedBuf = null;
-    this._refreshViews();
-    this.port.postMessage({ type: "sf2Loaded", name, presets });
   }
 
   _dispatch(msg) {

@@ -48,3 +48,55 @@ test("MujicaPianoSynth.handleLog routes wire events", () => {
     ["PANIC"],
   ]);
 });
+
+test("MujicaPianoSynth.ensure resumes suspended & iOS interrupted AudioContext and CC 121 resets state", () => {
+  let resumeCalls = 0;
+  let silentStarts = 0;
+  class FakeAudioContext {
+    constructor() {
+      this.state = "suspended";
+      this.sampleRate = 48000;
+      this.destination = {};
+    }
+    resume() {
+      resumeCalls++;
+      this.state = "running";
+      return Promise.resolve();
+    }
+    createGain() {
+      return { gain: { value: 1 }, connect() {} };
+    }
+    createBuffer() { return {}; }
+    createBufferSource() {
+      return { buffer: null, connect() {}, start() { silentStarts++; } };
+    }
+  }
+  const origAC = globalThis.AudioContext;
+  globalThis.AudioContext = FakeAudioContext;
+  try {
+    const synth = new MujicaPianoSynth();
+    synth._bootAudioEngine = () => {};
+    const ctx = synth.ensure();
+    assert.equal(resumeCalls, 1, "resumes newly created suspended AudioContext immediately");
+    assert.equal(silentStarts, 1, "kicks iOS audio session with 1-sample silent buffer");
+    // Simulate iOS Safari non-standard "interrupted" state when switching pages/demos
+    ctx.state = "interrupted";
+    synth.ensure();
+    assert.equal(resumeCalls, 2, "resumes iOS Safari interrupted AudioContext");
+
+    // CC 7 / CC 11 / CC 64 followed by CC 121 Reset All Controllers
+    synth.controlChange(0, 7, 0);
+    synth.controlChange(0, 11, 0);
+    synth.controlChange(0, 64, 127);
+    assert.equal(synth.channels[0].ccVol, 0);
+    assert.equal(synth.channels[0].expression, 0);
+    assert.equal(synth.channels[0].sustain, true);
+    synth.controlChange(0, 121, 0);
+    assert.equal(synth.channels[0].ccVol, 127);
+    assert.equal(synth.channels[0].expression, 127);
+    assert.equal(synth.channels[0].sustain, false);
+  } finally {
+    if (origAC === undefined) delete globalThis.AudioContext;
+    else globalThis.AudioContext = origAC;
+  }
+});

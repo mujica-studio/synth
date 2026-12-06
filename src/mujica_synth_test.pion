@@ -321,3 +321,21 @@ test "RealtimeSynth GM fallback, CC64 sustain pedal, click, and 80-note voice st
   let act_zero = synth.render(128)
   debug_assert(act_zero == 0 && synth.peak_level() < 0.0001, "all_notes_off silences cleanly")
 }
+
+test "RealtimeSynth CC 121 resets faded-out CC7/CC11/CC64 across demo switches" {
+  let synth = RealtimeSynth::new(48000.0)
+  // Simulate a previous song fading channel 0 to silence via CC7=0, CC11=0, CC64=127
+  synth.control_change(0, 7, 0)
+  synth.control_change(0, 11, 0)
+  synth.control_change(0, 64, 127)
+  synth.note_on(0, 60, 100)
+  let _ = synth.render(128)
+  debug_assert(synth.peak_level() < 0.0001, "faded-out channel is silent before reset")
+
+  // Switch demos: panic + CC 121 (Reset All Controllers)
+  synth.all_notes_off()
+  synth.control_change(0, 121, 0)
+  synth.note_on(0, 64, 100)
+  let _ = synth.render(128)
+  debug_assert(synth.peak_level() > 0.02, "channel renders audible audio after CC 121 reset")
+}
