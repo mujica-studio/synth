@@ -677,3 +677,74 @@ test "high-register GM/SF2 pianos release cleanly and non-piano CC64>=64 sustain
   debug_assert(non_piano.active_voices() == 0, "non-piano releases cleanly when CC64 drops below 64")
 }
 
+test "piano bank trims leading silence and aligns onset" {
+  // Build a 32 kHz mono MUJP zone with 1600 frames (50 ms) of leading silence followed by a sine wave
+  let sr = 32000
+  let silence_frames = 1600
+  let tone_frames = 3200
+  let total_frames = silence_frames + tone_frames
+  let buf = StringBuilder::new()
+  // Header (16 bytes): "MUJP", version=1, zone_count=1, sample_rate=32000, channels=1
+  write_ascii(buf, "MUJP")
+  push_u16_le(buf, 1)
+  push_u16_le(buf, 1)
+  push_u32_le(buf, sr)
+  push_u32_le(buf, 1)
+  // Zone entry (18 bytes): root=60, key=0..127, vel=1..127, flags=0, gain_cb=0, start=0, count=total, rel=0
+  buf.write_byte((60).to_byte())
+  buf.write_byte((0).to_byte())
+  buf.write_byte((127).to_byte())
+  buf.write_byte((1).to_byte())
+  buf.write_byte((127).to_byte())
+  buf.write_byte((0).to_byte())
+  push_u16_le(buf, 0)
+  push_u32_le(buf, 0)
+  push_u32_le(buf, total_frames)
+  push_u16_le(buf, 0)
+  let mut i = 0
+  while i < total_frames {
+    let sample = if i < silence_frames {
+      0
+    } else {
+      let t = (i - silence_frames).to_double() / sr.to_double()
+      ((2.0 * 3.141592653589793 * 261.625565 * t).sin() * 16000.0).round().to_int()
+    }
+    push_u16_le(buf, sample & 0xFFFF)
+    i += 1
+  }
+  let data = buf.to_bytes()
+  match parse_piano_bank(data) {
+    None => debug_assert(false, "valid MUJP bank should parse")
+    Some(bank) => {
+      debug_assert(bank.zones.length() == 1, "one zone parsed")
+      let z = bank.zones[0]
+      // Trimmed start_frame should skip ~50 ms of silence minus ~0.75 ms pre-roll (~1576 frames)
+      debug_assert(z.start_frame > 1500 && z.start_frame < 1620, "leading silence trimmed close to onset")
+      debug_assert(z.frame_count == total_frames - z.start_frame, "frame_count matches trimmed length")
+    }
+  }
+}
+
+test "railsback stretch tuning and FDN reverb sustain smoothly" {
+  debug_assert(piano_stretch_cents(69) == 0.0, "A4 reference has 0 cent stretch")
+  debug_assert(piano_stretch_cents(21) < -10.0, "A0 bass stretches flat")
+  debug_assert(piano_stretch_cents(108) > 15.0, "C8 treble stretches sharp")
+
+  // Verify FDN concert hall reverb produces smooth stereo tail and clears cleanly on all_notes_off
+  let s = RealtimeSynth::new(48000.0)
+  s.note_on(0, 60, 100)
+  let mut max_abs = 0.0
+  let mut b = 0
+  while b < 20 {
+    let _ = s.render(128)
+    let p = s.peak_level()
+    if p > max_abs { max_abs = p }
+    b += 1
+  }
+  debug_assert(max_abs > 0.01 && max_abs <= 1.0, "FDN reverb output stays within safe headroom")
+  s.all_notes_off()
+  let _ = s.render(128)
+  debug_assert(s.peak_level() == 0.0, "all_notes_off clears all FDN reverb lines cleanly")
+}
+
+

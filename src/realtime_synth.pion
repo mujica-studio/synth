@@ -174,41 +174,26 @@ fn empty_voice() -> Voice {
   }
 }
 
-struct CombFilter {
+struct FdnLine {
   buf : Array[Double]
   len : Int
   mut idx : Int
   mut lp : Double
 }
 
-fn new_comb(len : Int) -> CombFilter {
-  let n = if len < 32 { 32 } else { len }
+fn new_fdn_line(len : Int) -> FdnLine {
+  let n = if len < 64 { 64 } else { len }
   let buf : Array[Double] = []
   let mut i = 0
   while i < n {
     buf.push(0.0)
     i += 1
   }
-  CombFilter::{ buf, len: n, idx: 0, lp: 0.0 }
+  FdnLine::{ buf, len: n, idx: 0, lp: 0.0 }
 }
 
-struct AllpassFilter {
-  buf : Array[Double]
-  len : Int
-  mut idx : Int
-}
-
-fn new_allpass(len : Int) -> AllpassFilter {
-  let n = if len < 16 { 16 } else { len }
-  let buf : Array[Double] = []
-  let mut i = 0
-  while i < n {
-    buf.push(0.0)
-    i += 1
-  }
-  AllpassFilter::{ buf, len: n, idx: 0 }
-}
-
+/// Concert Hall Acoustic Space: 6-tap stereo early reflections + 8-channel unitary Hadamard FDN
+/// with per-line wooden high-frequency absorption (dense, smooth, non-metallic reverb tail).
 struct StereoReverb {
   er_buf_l : Array[Double]
   er_buf_r : Array[Double]
@@ -216,10 +201,7 @@ struct StereoReverb {
   mut er_idx : Int
   er_taps_l : Array[Int]
   er_taps_r : Array[Int]
-  combs_l : Array[CombFilter]
-  combs_r : Array[CombFilter]
-  aps_l : Array[AllpassFilter]
-  aps_r : Array[AllpassFilter]
+  lines : Array[FdnLine]
   mut feedback : Double
   mut damp : Double
   mut wet : Double
@@ -229,7 +211,7 @@ struct StereoReverb {
 
 fn new_stereo_reverb(sr : Double) -> StereoReverb {
   let scale = sr / 44100.0
-  let er_len = (1800.0 * scale).round().to_int()
+  let er_len = (2200.0 * scale).round().to_int()
   let er_len_safe = if er_len < 512 { 512 } else { er_len }
   let er_buf_l : Array[Double] = []
   let er_buf_r : Array[Double] = []
@@ -241,33 +223,24 @@ fn new_stereo_reverb(sr : Double) -> StereoReverb {
   }
   let er_taps_l : Array[Int] = [
     (317.0 * scale).round().to_int(),
-    (697.0 * scale).round().to_int(),
-    (1063.0 * scale).round().to_int(),
+    (683.0 * scale).round().to_int(),
+    (1129.0 * scale).round().to_int(),
   ]
   let er_taps_r : Array[Int] = [
-    (499.0 * scale).round().to_int(),
-    (853.0 * scale).round().to_int(),
-    (1307.0 * scale).round().to_int(),
+    (461.0 * scale).round().to_int(),
+    (863.0 * scale).round().to_int(),
+    (1381.0 * scale).round().to_int(),
   ]
-  let cl : Array[CombFilter] = [
-    new_comb((1116.0 * scale).round().to_int()),
-    new_comb((1277.0 * scale).round().to_int()),
-    new_comb((1422.0 * scale).round().to_int()),
-    new_comb((1557.0 * scale).round().to_int()),
-  ]
-  let cr : Array[CombFilter] = [
-    new_comb((1139.0 * scale).round().to_int()),
-    new_comb((1300.0 * scale).round().to_int()),
-    new_comb((1445.0 * scale).round().to_int()),
-    new_comb((1580.0 * scale).round().to_int()),
-  ]
-  let al : Array[AllpassFilter] = [
-    new_allpass((556.0 * scale).round().to_int()),
-    new_allpass((441.0 * scale).round().to_int()),
-  ]
-  let ar : Array[AllpassFilter] = [
-    new_allpass((579.0 * scale).round().to_int()),
-    new_allpass((464.0 * scale).round().to_int()),
+  // 8 mutually-prime delay lengths (~25 ms .. 62 ms @ 44.1 kHz) for high modal density
+  let lines : Array[FdnLine] = [
+    new_fdn_line((1103.0 * scale).round().to_int()),
+    new_fdn_line((1283.0 * scale).round().to_int()),
+    new_fdn_line((1481.0 * scale).round().to_int()),
+    new_fdn_line((1699.0 * scale).round().to_int()),
+    new_fdn_line((1933.0 * scale).round().to_int()),
+    new_fdn_line((2179.0 * scale).round().to_int()),
+    new_fdn_line((2447.0 * scale).round().to_int()),
+    new_fdn_line((2731.0 * scale).round().to_int()),
   ]
   StereoReverb::{
     er_buf_l,
@@ -276,13 +249,10 @@ fn new_stereo_reverb(sr : Double) -> StereoReverb {
     er_idx: 0,
     er_taps_l,
     er_taps_r,
-    combs_l: cl,
-    combs_r: cr,
-    aps_l: al,
-    aps_r: ar,
-    feedback: 0.82,
-    damp: 0.30,
-    wet: 0.24,
+    lines,
+    feedback: 0.84,
+    damp: 0.44,
+    wet: 0.28,
     er_wet: 0.16,
     tail_samples: 0,
   }
@@ -297,25 +267,12 @@ fn clear_reverb(rev : StereoReverb) -> Unit {
   }
   rev.er_idx = 0
   let mut k = 0
-  while k < rev.combs_l.length() {
-    let cl = rev.combs_l[k]
-    let cr = rev.combs_r[k]
+  while k < rev.lines.length() {
+    let ln = rev.lines[k]
     i = 0
-    while i < cl.len { cl.buf[i] = 0.0; i += 1 }
-    i = 0
-    while i < cr.len { cr.buf[i] = 0.0; i += 1 }
-    cl.lp = 0.0
-    cr.lp = 0.0
-    k += 1
-  }
-  k = 0
-  while k < rev.aps_l.length() {
-    let al = rev.aps_l[k]
-    let ar = rev.aps_r[k]
-    i = 0
-    while i < al.len { al.buf[i] = 0.0; i += 1 }
-    i = 0
-    while i < ar.len { ar.buf[i] = 0.0; i += 1 }
+    while i < ln.len { ln.buf[i] = 0.0; i += 1 }
+    ln.lp = 0.0
+    ln.idx = 0
     k += 1
   }
   rev.tail_samples = 0
@@ -707,6 +664,18 @@ fn RealtimeSynth::trigger_sf2_zone(
   }
 }
 
+/// Concert grand Railsback stretched-tuning curve in cents (0 at A4=69, ~-26c at A0, ~+28c at C8).
+fn piano_stretch_cents(pitch : Int) -> Double {
+  let x = (pitch - 69).to_double() / 39.0
+  let x2 = x * x
+  let x3 = x2 * x
+  if pitch >= 69 {
+    x2 * 18.0 + x3 * 10.0
+  } else {
+    -x2 * 12.0 + x3 * 6.0
+  }
+}
+
 fn RealtimeSynth::trigger_piano_zone(
   self : RealtimeSynth,
   bank : PianoBank,
@@ -725,31 +694,32 @@ fn RealtimeSynth::trigger_piano_zone(
   let v = self.voices[slot]
   self.age_counter += 1
 
-  let semitones = (pitch - z.root_pitch).to_double()
+  // Apply incremental Railsback stretched tuning when transposing away from recorded root pitch
+  let stretch_delta_st = (piano_stretch_cents(pitch) - piano_stretch_cents(z.root_pitch)) * 0.01
+  let semitones = (pitch - z.root_pitch).to_double() + stretch_delta_st
   let rate = (bank.sample_rate.to_double() * self.inv_sr) * (2.0).pow(semitones / 12.0)
 
-  // Continuous nonlinear velocity curve:
-  // Combines dual-layer crossfade with continuous dynamic hammer brightness and subtle ff tension,
-  // eliminating step jumps across velocity layers (TruePianos-style continuous response).
+  // Continuous concert grand velocity curve with realistic pp->fff dynamic range (~36 dB):
+  // Soft accompaniment sits warmly underneath while forte melodies sing cleanly on top.
   let vel_norm = rt_clamp(vel.to_double() / 127.0, 0.04, 1.0)
   let layer_span = rt_max((z.vel_hi - z.vel_lo).to_double(), 1.0)
   let layer_pos = rt_clamp((vel - z.vel_lo).to_double() / layer_span, 0.0, 1.0)
   let gain_trim = (10.0).pow(z.gain_cb.to_double() / 200.0)
   // Smooth continuous gain envelope: fade intra-layer tilt down to 1.0 right at the layer boundary
-  // where dual-layer crossfade (xfade_w -> 0.5) takes over, eliminating step dips at 32/33, 64/65, 96/97.
+  // where dual-layer crossfade (xfade_w -> 0.5) takes over, eliminating step dips at layer edges.
   let tilt_scale = 1.0 - rt_clamp(xfade_w * 2.0, 0.0, 1.0)
   let intra_gain = 1.0 + (layer_pos - 0.5) * 0.22 * tilt_scale
-  let vel_curve = (0.24 + 0.76 * vel_norm.pow(1.22)) * intra_gain
-  let base_gain = vel_curve * gain_trim * 1.04
+  let vel_curve = (0.06 + 0.94 * vel_norm.pow(1.62)) * intra_gain
+  let base_gain = vel_curve * gain_trim * 1.18
 
-  // Crisp velocity-dependent hammer strike attack (1.0 ms ff -> 3.4 ms pp)
-  let atk_ms = 3.4 - 2.4 * vel_norm
+  // Crisp velocity-dependent hammer strike attack (0.8 ms ff -> 3.0 ms pp)
+  let atk_ms = 3.0 - 2.2 * vel_norm
   let atk_samples = rt_max((atk_ms * 0.001) * self.sample_rate, 1.0)
-  // Pitch-graded damper release: bass strings damp slower (~400 ms), treble faster (~175 ms)
+  // Pitch-graded damper release: bass strings damp slower (~420 ms), treble faster (~175 ms)
   let rel_ms = if z.release_ms > 0 {
     z.release_ms.to_double()
   } else {
-    rt_clamp(400.0 - (pitch - 21).to_double() * 2.6, 170.0, 440.0)
+    rt_clamp(420.0 - (pitch - 21).to_double() * 2.7, 175.0, 450.0)
   }
   let rel_samples = rt_max((rel_ms * 0.001) * self.sample_rate, 64.0)
   let rel_mul = (-6.907755278982137 / rel_samples).exp()
@@ -761,16 +731,16 @@ fn RealtimeSynth::trigger_piano_zone(
   let bright_boost = if is_bright { 1600.0 } else { 0.0 }
   let pitch_bright = rt_clamp((pitch - 21).to_double() / 87.0, 0.0, 1.0)
   let fc_atk = rt_clamp(
-    1850.0 + bright_boost + vel_norm.pow(1.50) * 16800.0 + pitch_bright * 1800.0,
-    1800.0,
+    1400.0 + bright_boost + vel_norm.pow(1.65) * 17600.0 + pitch_bright * 1800.0,
+    1350.0,
     19600.0,
   )
   let fc_sus = rt_clamp(
-    920.0 + bright_boost * 0.5 + vel_norm.pow(1.30) * 3400.0 + pitch_bright * 1200.0,
-    900.0,
-    6200.0,
+    720.0 + bright_boost * 0.5 + vel_norm.pow(1.40) * 3900.0 + pitch_bright * 1100.0,
+    700.0,
+    6000.0,
   )
-  let fc_rel = rt_clamp(480.0 + (pitch - 21).to_double() * 6.5, 460.0, 1100.0)
+  let fc_rel = rt_clamp(460.0 + (pitch - 21).to_double() * 6.0, 440.0, 1050.0)
 
   let lpf_atk_alpha = if fc_atk >= 18500.0 {
     1.0
@@ -805,6 +775,35 @@ fn RealtimeSynth::trigger_piano_zone(
     }
   }
 
+  // Seamless period-aligned sustain tail extension for compact piano samples (~3-4 s):
+  // Prevents long held chords / pedaled phrases from cutting off abruptly by crossfading a
+  // pitch-period-aligned steady-state window near the end of the recording under natural string decay.
+  let mut tail_loop_start = 0
+  let mut tail_loop_end = 0
+  let mut tail_loop_mode = 0
+  let mut tail_dec_mul = 1.0
+  let bsr = bank.sample_rate.to_double()
+  if z.frame_count >= bank.sample_rate {
+    let margin = (0.14 * bsr).round().to_int()
+    let root_hz = rt_midi_to_hz(z.root_pitch)
+    let period_f = bsr / root_hz
+    let target_periods = rt_max((0.45 * root_hz).round(), 2.0)
+    let mut loop_len = (target_periods * period_f).round().to_int()
+    let max_loop_len = z.frame_count / 3
+    if loop_len > max_loop_len {
+      let fit_periods = rt_max((max_loop_len.to_double() / period_f).floor(), 1.0)
+      loop_len = (fit_periods * period_f).round().to_int()
+    }
+    if loop_len >= 64 && z.frame_count - margin - loop_len > bank.sample_rate / 4 {
+      tail_loop_end = z.start_frame + z.frame_count - margin
+      tail_loop_start = tail_loop_end - loop_len
+      tail_loop_mode = 2
+      // Pitch-graded natural exponential decay time constant (bass ~7.5 s, C4 ~4.2 s, treble ~1.6 s)
+      let tail_tau = rt_clamp(7.5 - (pitch - 21).to_double() * 0.075, 1.5, 7.8)
+      tail_dec_mul = (-self.inv_sr / tail_tau).exp()
+    }
+  }
+
   // Top register of a concert grand (MIDI >= 90, F#6+) has no dampers — notes ring naturally
   let undamped = z.undamped || pitch >= 90
 
@@ -820,9 +819,9 @@ fn RealtimeSynth::trigger_piano_zone(
   v.pos = z.start_frame.to_double()
   v.step = rt_clamp(rate, 0.05, 16.0)
   v.sample_end = z.start_frame + z.frame_count
-  v.loop_start = 0
-  v.loop_end = 0
-  v.loop_mode = 0
+  v.loop_start = tail_loop_start
+  v.loop_end = tail_loop_end
+  v.loop_mode = tail_loop_mode
   v.pos2 = pos2
   v.sample_end2 = sample_end2
   v.xfade_w = w2
@@ -831,7 +830,7 @@ fn RealtimeSynth::trigger_piano_zone(
   v.env = 0.0
   v.atk_inc = 1.0 / atk_samples
   v.hold_left = 0
-  v.dec_mul = 1.0
+  v.dec_mul = tail_dec_mul
   v.sus_level = 1.0
   v.rel_mul = rel_mul
   v.base_rel_mul = rel_mul
@@ -1456,9 +1455,21 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
             let is_stereo = pbank.channels == 2
             let s_end = v.sample_end
             let s_end2 = v.sample_end2
+            let tl_mode = v.loop_mode
+            let tl_start = v.loop_start
+            let tl_end = v.loop_end
+            let tl_len = (tl_end - tl_start).to_double()
+            let tl_xfade_i = if tl_mode == 2 {
+              let third = (tl_end - tl_start) / 3
+              if third < 1536 { third } else { 1536 }
+            } else {
+              0
+            }
+            let tl_xfade_f = tl_xfade_i.to_double()
+            let tl_xfade_start = (tl_end - tl_xfade_i).to_double()
+            let tl_dec_mul = v.dec_mul
             let xfade_w = v.xfade_w
             let has_xfade = xfade_w > 0.001 && s_end2 > 1
-            let w1 = 1.0 - xfade_w
             let step = v.step
             let atk_inc = v.atk_inc
             let rel_mul = v.rel_mul
@@ -1474,6 +1485,7 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
             let mut pos2 = v.pos2
             let mut stage = v.env_stage
             let mut env = v.env
+            let mut in_tail = v.hold_left
             let mut lpf_alpha = v.lpf_alpha
             let mut lpf_zl = v.lpf_z
             let mut lpf_zr = v.lpf_zr
@@ -1494,6 +1506,18 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
                   alive = false
                   break
                 }
+              } else if in_tail != 0 {
+                // Natural exponential string decay in extended sustain tail
+                env = env * tl_dec_mul
+                if env < 0.0002 {
+                  alive = false
+                  break
+                }
+              }
+
+              if tl_mode == 2 && pos >= tl_end.to_double() {
+                pos = pos - tl_len
+                in_tail = 1
               }
 
               let idx = pos.floor().to_int()
@@ -1526,7 +1550,37 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
                 let mut raw_l = l0 + frac * (l1 - l0)
                 let mut raw_r = r0 + frac * (r1 - r0)
 
-                if has_xfade {
+                // Smooth crossfade near tail loop boundary to eliminate any loop seam
+                if tl_mode == 2 && tl_xfade_i > 0 && pos >= tl_xfade_start {
+                  let alpha = rt_clamp((pos - tl_xfade_start) / tl_xfade_f, 0.0, 1.0)
+                  let w_pos = pos - tl_len
+                  let w_idx = w_pos.floor().to_int()
+                  if w_idx >= tl_start && w_idx < s_end - 1 {
+                    let w_frac = w_pos - w_idx.to_double()
+                    let wbo0 = pcm_base + w_idx * 4
+                    let wl0_i = data[wbo0].to_int() | (data[wbo0 + 1].to_int() << 8)
+                    let wr0_i = data[wbo0 + 2].to_int() | (data[wbo0 + 3].to_int() << 8)
+                    let wl0 = (if wl0_i >= 32768 { wl0_i - 65536 } else { wl0_i }).to_double() * i16_scale
+                    let wr0 = (if wr0_i >= 32768 { wr0_i - 65536 } else { wr0_i }).to_double() * i16_scale
+                    let wbo1 = wbo0 + 4
+                    let wl1_i = data[wbo1].to_int() | (data[wbo1 + 1].to_int() << 8)
+                    let wr1_i = data[wbo1 + 2].to_int() | (data[wbo1 + 3].to_int() << 8)
+                    let wl1 = (if wl1_i >= 32768 { wl1_i - 65536 } else { wl1_i }).to_double() * i16_scale
+                    let wr1 = (if wr1_i >= 32768 { wr1_i - 65536 } else { wr1_i }).to_double() * i16_scale
+                    let wrap_l = wl0 + w_frac * (wl1 - wl0)
+                    let wrap_r = wr0 + w_frac * (wr1 - wr0)
+                    raw_l = raw_l * (1.0 - alpha) + wrap_l * alpha
+                    raw_r = raw_r * (1.0 - alpha) + wrap_r * alpha
+                  }
+                }
+
+                if has_xfade && in_tail == 0 {
+                  let eff_xw = if tl_mode == 2 && tl_xfade_i > 0 && pos >= tl_xfade_start {
+                    xfade_w * (1.0 - rt_clamp((pos - tl_xfade_start) / tl_xfade_f, 0.0, 1.0))
+                  } else {
+                    xfade_w
+                  }
+                  let eff_w1 = 1.0 - eff_xw
                   let idx2 = pos2.floor().to_int()
                   if idx2 < s_end2 - 1 {
                     let frac2 = pos2 - idx2.to_double()
@@ -1544,11 +1598,11 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
 
                     let sec_l = l20 + frac2 * (l21 - l20)
                     let sec_r = r20 + frac2 * (r21 - r20)
-                    raw_l = raw_l * w1 + sec_l * xfade_w
-                    raw_r = raw_r * w1 + sec_r * xfade_w
+                    raw_l = raw_l * eff_w1 + sec_l * eff_xw
+                    raw_r = raw_r * eff_w1 + sec_r * eff_xw
                   } else {
-                    raw_l = raw_l * w1
-                    raw_r = raw_r * w1
+                    raw_l = raw_l * eff_w1
+                    raw_r = raw_r * eff_w1
                   }
                 }
 
@@ -1574,7 +1628,30 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
                 let s1 = (if raw1 >= 32768 { raw1 - 65536 } else { raw1 }).to_double() * i16_scale
                 let mut raw_s = s0 + frac * (s1 - s0)
 
-                if has_xfade {
+                if tl_mode == 2 && tl_xfade_i > 0 && pos >= tl_xfade_start {
+                  let alpha = rt_clamp((pos - tl_xfade_start) / tl_xfade_f, 0.0, 1.0)
+                  let w_pos = pos - tl_len
+                  let w_idx = w_pos.floor().to_int()
+                  if w_idx >= tl_start && w_idx < s_end - 1 {
+                    let w_frac = w_pos - w_idx.to_double()
+                    let wbo0 = pcm_base + w_idx * 2
+                    let ws0_i = data[wbo0].to_int() | (data[wbo0 + 1].to_int() << 8)
+                    let ws0 = (if ws0_i >= 32768 { ws0_i - 65536 } else { ws0_i }).to_double() * i16_scale
+                    let wbo1 = wbo0 + 2
+                    let ws1_i = data[wbo1].to_int() | (data[wbo1 + 1].to_int() << 8)
+                    let ws1 = (if ws1_i >= 32768 { ws1_i - 65536 } else { ws1_i }).to_double() * i16_scale
+                    let wrap_s = ws0 + w_frac * (ws1 - ws0)
+                    raw_s = raw_s * (1.0 - alpha) + wrap_s * alpha
+                  }
+                }
+
+                if has_xfade && in_tail == 0 {
+                  let eff_xw = if tl_mode == 2 && tl_xfade_i > 0 && pos >= tl_xfade_start {
+                    xfade_w * (1.0 - rt_clamp((pos - tl_xfade_start) / tl_xfade_f, 0.0, 1.0))
+                  } else {
+                    xfade_w
+                  }
+                  let eff_w1 = 1.0 - eff_xw
                   let idx2 = pos2.floor().to_int()
                   if idx2 < s_end2 - 1 {
                     let frac2 = pos2 - idx2.to_double()
@@ -1585,9 +1662,9 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
                     let r21 = data[b21].to_int() | (data[b21 + 1].to_int() << 8)
                     let s21 = (if r21 >= 32768 { r21 - 65536 } else { r21 }).to_double() * i16_scale
                     let sec_s = s20 + frac2 * (s21 - s20)
-                    raw_s = raw_s * w1 + sec_s * xfade_w
+                    raw_s = raw_s * eff_w1 + sec_s * eff_xw
                   } else {
-                    raw_s = raw_s * w1
+                    raw_s = raw_s * eff_w1
                   }
                 }
 
@@ -1610,7 +1687,7 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
               rev_r[f] = rev_r[f] + sr_s * rsend
 
               pos = pos + step
-              if has_xfade {
+              if has_xfade && in_tail == 0 {
                 pos2 = pos2 + step
               }
               f += 1
@@ -1620,6 +1697,7 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
             v.pos2 = pos2
             v.env_stage = stage
             v.env = env
+            v.hold_left = in_tail
             v.lpf_alpha = lpf_alpha
             v.lpf_z = lpf_zl
             v.lpf_zr = lpf_zr
@@ -1949,10 +2027,10 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
     }
   }
 
-  // 3. Concert Hall Acoustic Space: Early Reflections + Stereo Freeverb Tail
+  // 3. Concert Hall Acoustic Space: Early Reflections + 8-Channel Unitary Hadamard FDN Tail
   let rev = self.reverb
   if active > 0 {
-    rev.tail_samples = (self.sample_rate * 2.6).round().to_int()
+    rev.tail_samples = (self.sample_rate * 3.0).round().to_int()
   }
   if rev.tail_samples > 0 {
     let fb = rev.feedback
@@ -1971,18 +2049,15 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
     let etr1 = rev.er_taps_r[1]
     let etr2 = rev.er_taps_r[2]
 
-    let cl0 = rev.combs_l[0]
-    let cl1 = rev.combs_l[1]
-    let cl2 = rev.combs_l[2]
-    let cl3 = rev.combs_l[3]
-    let cr0 = rev.combs_r[0]
-    let cr1 = rev.combs_r[1]
-    let cr2 = rev.combs_r[2]
-    let cr3 = rev.combs_r[3]
-    let al0 = rev.aps_l[0]
-    let al1 = rev.aps_l[1]
-    let ar0 = rev.aps_r[0]
-    let ar1 = rev.aps_r[1]
+    let l0 = rev.lines[0]
+    let l1 = rev.lines[1]
+    let l2 = rev.lines[2]
+    let l3 = rev.lines[3]
+    let l4 = rev.lines[4]
+    let l5 = rev.lines[5]
+    let l6 = rev.lines[6]
+    let l7 = rev.lines[7]
+    let inv_sqrt8 = 0.3535533905932738
 
     f = 0
     while f < frames {
@@ -1999,93 +2074,48 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
       let mut i_r1 = er_idx - etr1; if i_r1 < 0 { i_r1 += er_len }
       let mut i_r2 = er_idx - etr2; if i_r2 < 0 { i_r2 += er_len }
 
-      let er_l = er_bl[i_l0] * 0.52 - er_br[i_r1] * 0.36 + er_bl[i_l2] * 0.28
-      let er_r = er_br[i_r0] * 0.52 - er_bl[i_l1] * 0.36 + er_br[i_r2] * 0.28
+      let er_l = er_bl[i_l0] * 0.48 - er_br[i_r1] * 0.34 + er_bl[i_l2] * 0.24
+      let er_r = er_br[i_r0] * 0.48 - er_bl[i_l1] * 0.34 + er_br[i_r2] * 0.24
       er_idx += 1
       if er_idx >= er_len { er_idx = 0 }
 
-      let in_l = (send_l + er_l * 0.35) * 0.24
-      let in_r = (send_r + er_r * 0.35) * 0.24
+      let in_l = (send_l + er_l * 0.32) * 0.42
+      let in_r = (send_r + er_r * 0.32) * 0.42
 
-      // Stage 3b: 4 parallel damped comb filters (Left)
-      let y0l = cl0.buf[cl0.idx]
-      cl0.lp = y0l * damp2 + cl0.lp * damp1
-      cl0.buf[cl0.idx] = in_l + cl0.lp * fb
-      cl0.idx += 1
-      if cl0.idx >= cl0.len { cl0.idx = 0 }
+      // Stage 3b: Read 8 delay lines + per-line wooden lowpass absorption
+      let r0 = l0.buf[l0.idx]; l0.lp = r0 * damp2 + l0.lp * damp1; let d0 = l0.lp
+      let r1 = l1.buf[l1.idx]; l1.lp = r1 * damp2 + l1.lp * damp1; let d1 = l1.lp
+      let r2 = l2.buf[l2.idx]; l2.lp = r2 * damp2 + l2.lp * damp1; let d2 = l2.lp
+      let r3 = l3.buf[l3.idx]; l3.lp = r3 * damp2 + l3.lp * damp1; let d3 = l3.lp
+      let r4 = l4.buf[l4.idx]; l4.lp = r4 * damp2 + l4.lp * damp1; let d4 = l4.lp
+      let r5 = l5.buf[l5.idx]; l5.lp = r5 * damp2 + l5.lp * damp1; let d5 = l5.lp
+      let r6 = l6.buf[l6.idx]; l6.lp = r6 * damp2 + l6.lp * damp1; let d6 = l6.lp
+      let r7 = l7.buf[l7.idx]; l7.lp = r7 * damp2 + l7.lp * damp1; let d7 = l7.lp
 
-      let y1l = cl1.buf[cl1.idx]
-      cl1.lp = y1l * damp2 + cl1.lp * damp1
-      cl1.buf[cl1.idx] = in_l + cl1.lp * fb
-      cl1.idx += 1
-      if cl1.idx >= cl1.len { cl1.idx = 0 }
+      // Stage 3c: Fast 8x8 Unitary Walsh-Hadamard mixing matrix (energy-preserving)
+      let a0 = d0 + d1; let a1 = d0 - d1
+      let a2 = d2 + d3; let a3 = d2 - d3
+      let a4 = d4 + d5; let a5 = d4 - d5
+      let a6 = d6 + d7; let a7 = d6 - d7
 
-      let y2l = cl2.buf[cl2.idx]
-      cl2.lp = y2l * damp2 + cl2.lp * damp1
-      cl2.buf[cl2.idx] = in_l + cl2.lp * fb
-      cl2.idx += 1
-      if cl2.idx >= cl2.len { cl2.idx = 0 }
+      let b0 = a0 + a2; let b2 = a0 - a2
+      let b1 = a1 + a3; let b3 = a1 - a3
+      let b4 = a4 + a6; let b6 = a4 - a6
+      let b5 = a5 + a7; let b7 = a5 - a7
 
-      let y3l = cl3.buf[cl3.idx]
-      cl3.lp = y3l * damp2 + cl3.lp * damp1
-      cl3.buf[cl3.idx] = in_l + cl3.lp * fb
-      cl3.idx += 1
-      if cl3.idx >= cl3.len { cl3.idx = 0 }
+      let g = fb * inv_sqrt8
+      l0.buf[l0.idx] = (b0 + b4) * g + in_l; l0.idx += 1; if l0.idx >= l0.len { l0.idx = 0 }
+      l1.buf[l1.idx] = (b1 + b5) * g + in_r; l1.idx += 1; if l1.idx >= l1.len { l1.idx = 0 }
+      l2.buf[l2.idx] = (b2 + b6) * g - in_l; l2.idx += 1; if l2.idx >= l2.len { l2.idx = 0 }
+      l3.buf[l3.idx] = (b3 + b7) * g - in_r; l3.idx += 1; if l3.idx >= l3.len { l3.idx = 0 }
+      l4.buf[l4.idx] = (b0 - b4) * g + in_r; l4.idx += 1; if l4.idx >= l4.len { l4.idx = 0 }
+      l5.buf[l5.idx] = (b1 - b5) * g + in_l; l5.idx += 1; if l5.idx >= l5.len { l5.idx = 0 }
+      l6.buf[l6.idx] = (b2 - b6) * g - in_r; l6.idx += 1; if l6.idx >= l6.len { l6.idx = 0 }
+      l7.buf[l7.idx] = (b3 - b7) * g - in_l; l7.idx += 1; if l7.idx >= l7.len { l7.idx = 0 }
 
-      let mut wl = y0l + y1l + y2l + y3l
-
-      // 2 series allpass diffusers (Left)
-      let a0l = al0.buf[al0.idx]
-      al0.buf[al0.idx] = wl + a0l * 0.5
-      wl = a0l - wl * 0.5
-      al0.idx += 1
-      if al0.idx >= al0.len { al0.idx = 0 }
-
-      let a1l = al1.buf[al1.idx]
-      al1.buf[al1.idx] = wl + a1l * 0.5
-      wl = a1l - wl * 0.5
-      al1.idx += 1
-      if al1.idx >= al1.len { al1.idx = 0 }
-
-      // 4 parallel damped comb filters (Right)
-      let y0r = cr0.buf[cr0.idx]
-      cr0.lp = y0r * damp2 + cr0.lp * damp1
-      cr0.buf[cr0.idx] = in_r + cr0.lp * fb
-      cr0.idx += 1
-      if cr0.idx >= cr0.len { cr0.idx = 0 }
-
-      let y1r = cr1.buf[cr1.idx]
-      cr1.lp = y1r * damp2 + cr1.lp * damp1
-      cr1.buf[cr1.idx] = in_r + cr1.lp * fb
-      cr1.idx += 1
-      if cr1.idx >= cr1.len { cr1.idx = 0 }
-
-      let y2r = cr2.buf[cr2.idx]
-      cr2.lp = y2r * damp2 + cr2.lp * damp1
-      cr2.buf[cr2.idx] = in_r + cr2.lp * fb
-      cr2.idx += 1
-      if cr2.idx >= cr2.len { cr2.idx = 0 }
-
-      let y3r = cr3.buf[cr3.idx]
-      cr3.lp = y3r * damp2 + cr3.lp * damp1
-      cr3.buf[cr3.idx] = in_r + cr3.lp * fb
-      cr3.idx += 1
-      if cr3.idx >= cr3.len { cr3.idx = 0 }
-
-      let mut wr = y0r + y1r + y2r + y3r
-
-      // 2 series allpass diffusers (Right)
-      let a0r = ar0.buf[ar0.idx]
-      ar0.buf[ar0.idx] = wr + a0r * 0.5
-      wr = a0r - wr * 0.5
-      ar0.idx += 1
-      if ar0.idx >= ar0.len { ar0.idx = 0 }
-
-      let a1r = ar1.buf[ar1.idx]
-      ar1.buf[ar1.idx] = wr + a1r * 0.5
-      wr = a1r - wr * 0.5
-      ar1.idx += 1
-      if ar1.idx >= ar1.len { ar1.idx = 0 }
+      // Decorrelated stereo tap sum
+      let wl = (d0 - d1 + d2 - d3 + d4 - d5 + d6 - d7) * 0.25
+      let wr = (d0 + d1 - d2 - d3 + d4 + d5 - d6 - d7) * 0.25
 
       out_l[f] = out_l[f] + er_l * er_wet + wl * wet
       out_r[f] = out_r[f] + er_r * er_wet + wr * wet
@@ -2097,7 +2127,7 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
     if rev.tail_samples < 0 { rev.tail_samples = 0 }
   }
 
-  // 4. Acoustic Soundboard Warmth (+2.0 dB gentle low-shelf @ 190 Hz) + Master Soft Limiter
+  // 4. Acoustic Soundboard Warmth (+1.8 dB gentle low-shelf @ 190 Hz) + Clean Master Soft Limiter
   let mg = self.master_gain
   let ba = self.body_alpha
   let mut bl = self.body_lp_l
@@ -2109,10 +2139,10 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
     let xr = out_r[f]
     bl = bl + ba * (xl - bl)
     br = br + ba * (xr - br)
-    let raw_l = (xl + bl * 0.24) * mg
-    let raw_r = (xr + br * 0.24) * mg
-    let lim_l = rt_clamp(raw_l / (1.0 + raw_l.abs() * 0.28), -0.99, 0.99)
-    let lim_r = rt_clamp(raw_r / (1.0 + raw_r.abs() * 0.28), -0.99, 0.99)
+    let raw_l = (xl + bl * 0.22) * mg
+    let raw_r = (xr + br * 0.22) * mg
+    let lim_l = rt_clamp(raw_l / (1.0 + raw_l.abs() * 0.18), -0.99, 0.99)
+    let lim_r = rt_clamp(raw_r / (1.0 + raw_r.abs() * 0.18), -0.99, 0.99)
     out_l[f] = lim_l
     out_r[f] = lim_r
     let al = lim_l.abs()
