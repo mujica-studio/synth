@@ -250,10 +250,10 @@ fn new_stereo_reverb(sr : Double) -> StereoReverb {
     er_taps_l,
     er_taps_r,
     lines,
-    feedback: 0.855,
-    damp: 0.56,
-    wet: 0.30,
-    er_wet: 0.22,
+    feedback: 0.845,
+    damp: 0.38,
+    wet: 0.28,
+    er_wet: 0.20,
     tail_samples: 0,
   }
 }
@@ -315,6 +315,15 @@ pub struct RealtimeSynth {
   mut click_env : Double
   mut click_env_mul : Double
   mut click_gain : Double
+  // Real-time Piano Studio tone parameters (inspired by The Grandeur / NOIRE):
+  // preset: 0=Concert Grand, 1=Bright Grand, 2=Warm Pure, 3=Intimate Studio, 4=Honky-Tonk
+  mut piano_preset : Int
+  mut piano_color : Double      // 0..1 (warm felt -> open concert -> bright crystalline)
+  mut piano_lid : Double        // 0..1 (closed -> half-stick -> full open concert lid)
+  mut piano_reverb : Double     // 0..1 (dry studio -> spacious concert hall)
+  mut piano_resonance : Double  // 0..1 (sympathetic string resonance amount)
+  mut piano_dynamics : Double   // 0..1 (compressed intimate -> wide concert dynamic range)
+  mut piano_mechanics : Double  // 0..1 (hammer felt & sustain pedal mechanical noise)
 }
 
 /// Create a new real-time synthesizer with all DSP buffers pre-allocated.
@@ -399,7 +408,114 @@ pub fn RealtimeSynth::new(sample_rate : Double) -> RealtimeSynth {
     click_env: 0.0,
     click_env_mul: 0.99,
     click_gain: 0.0,
+    piano_preset: 0,
+    piano_color: 0.62,
+    piano_lid: 0.80,
+    piano_reverb: 0.32,
+    piano_resonance: 0.55,
+    piano_dynamics: 0.65,
+    piano_mechanics: 0.45,
   }
+}
+
+fn RealtimeSynth::apply_piano_voicing(self : RealtimeSynth) -> Unit {
+  self.soundboard.update_voicing(self.sample_rate, self.piano_color, self.piano_lid)
+  self.sympathetic.gain_scale = self.piano_resonance * 1.82
+  self.mechanics.gain_scale = self.piano_mechanics * 2.2
+  // Scale hall reverb wetness and damping continuously with piano_reverb & piano_color
+  let r = rt_clamp(self.piano_reverb, 0.0, 1.0)
+  let c = rt_clamp(self.piano_color, 0.0, 1.0)
+  self.reverb.wet = 0.05 + r * 0.72
+  self.reverb.er_wet = 0.05 + r * 0.48
+  self.reverb.feedback = 0.78 + r * 0.115
+  self.reverb.damp = rt_clamp(0.62 - c * 0.38, 0.18, 0.72)
+}
+
+/// Set a real-time Piano Studio parameter (`value` in 0..100, or preset index 0..4 for param_id 0):
+///   0 = Voicing Preset (0=Concert Grand, 1=Bright Grand, 2=Warm Pure, 3=Intimate Studio, 4=Honky-Tonk)
+///   1 = Tone / Color (0..100, default 62)
+///   2 = Lid Position (0..100, default 80)
+///   3 = Hall Reverb (0..100, default 32)
+///   4 = String Resonance (0..100, default 55)
+///   5 = Dynamic Range (0..100, default 65)
+///   6 = Mechanics & Pedal Noise (0..100, default 45)
+pub fn RealtimeSynth::set_piano_param(self : RealtimeSynth, param_id : Int, value : Int) -> Unit {
+  if param_id == 0 {
+    let p = if value < 0 { 0 } else if value > 4 { 4 } else { value }
+    self.piano_preset = p
+    if p == 0 {
+      // Concert Grand (open, luminous, balanced Steinway)
+      self.piano_color = 0.62
+      self.piano_lid = 0.80
+      self.piano_reverb = 0.32
+      self.piano_resonance = 0.55
+      self.piano_dynamics = 0.65
+      self.piano_mechanics = 0.45
+    } else if p == 1 {
+      // Bright Grand (stage/pop crystalline clarity)
+      self.piano_color = 0.86
+      self.piano_lid = 0.95
+      self.piano_reverb = 0.34
+      self.piano_resonance = 0.50
+      self.piano_dynamics = 0.72
+      self.piano_mechanics = 0.42
+    } else if p == 2 {
+      // Warm Pure (intimate felt-warm NOIRE Pure character)
+      self.piano_color = 0.18
+      self.piano_lid = 0.45
+      self.piano_reverb = 0.40
+      self.piano_resonance = 0.65
+      self.piano_dynamics = 0.58
+      self.piano_mechanics = 0.55
+    } else if p == 3 {
+      // Intimate Studio (close-mic dry punchy upright/studio feel)
+      self.piano_color = 0.56
+      self.piano_lid = 0.65
+      self.piano_reverb = 0.12
+      self.piano_resonance = 0.38
+      self.piano_dynamics = 0.52
+      self.piano_mechanics = 0.60
+    } else {
+      // Honky-Tonk (vintage slightly detuned saloon unison)
+      self.piano_color = 0.72
+      self.piano_lid = 0.75
+      self.piano_reverb = 0.22
+      self.piano_resonance = 0.45
+      self.piano_dynamics = 0.60
+      self.piano_mechanics = 0.65
+    }
+    self.apply_piano_voicing()
+    return
+  }
+  let v = rt_clamp(value.to_double() / 100.0, 0.0, 1.0)
+  if param_id == 1 {
+    self.piano_color = v
+  } else if param_id == 2 {
+    self.piano_lid = v
+  } else if param_id == 3 {
+    self.piano_reverb = v
+  } else if param_id == 4 {
+    self.piano_resonance = v
+  } else if param_id == 5 {
+    self.piano_dynamics = v
+  } else if param_id == 6 {
+    self.piano_mechanics = v
+  } else {
+    return
+  }
+  self.apply_piano_voicing()
+}
+
+/// Read back current Piano Studio parameter value (preset 0..4 for id 0, else 0..100).
+pub fn RealtimeSynth::get_piano_param(self : RealtimeSynth, param_id : Int) -> Int {
+  if param_id == 0 { self.piano_preset }
+  else if param_id == 1 { (self.piano_color * 100.0).round().to_int() }
+  else if param_id == 2 { (self.piano_lid * 100.0).round().to_int() }
+  else if param_id == 3 { (self.piano_reverb * 100.0).round().to_int() }
+  else if param_id == 4 { (self.piano_resonance * 100.0).round().to_int() }
+  else if param_id == 5 { (self.piano_dynamics * 100.0).round().to_int() }
+  else if param_id == 6 { (self.piano_mechanics * 100.0).round().to_int() }
+  else { 0 }
 }
 
 /// Load a SoundFont2 (.sf2) binary bank. Returns the number of parsed presets (0 on error).
@@ -701,12 +817,21 @@ fn RealtimeSynth::trigger_piano_zone(
   let rr_bright = 1.0 + ((self.rng_state.to_double() / 1073741824.0) - 1.0) * 0.045
 
   // Apply incremental Railsback stretched tuning + subtle unison micro-drift
+  // (GM Program 3 Honky-Tonk or Honky preset adds vintage saloon unison detuning)
+  let c_prog = self.channels[ch].program
+  let is_honky = c_prog == 3 || self.piano_preset == 4
+  let honky_detune = if is_honky {
+    let sign = if (pitch + self.age_counter) % 2 == 0 { 1.0 } else { -1.0 }
+    sign * 0.11 // ±11 cents alternating saloon character
+  } else {
+    0.0
+  }
   let stretch_delta_st = (piano_stretch_cents(pitch) - piano_stretch_cents(z.root_pitch)) * 0.01
-  let semitones = (pitch - z.root_pitch).to_double() + stretch_delta_st + rr_pitch
+  let semitones = (pitch - z.root_pitch).to_double() + stretch_delta_st + rr_pitch + honky_detune
   let rate = (bank.sample_rate.to_double() * self.inv_sr) * (2.0).pow(semitones / 12.0)
 
-  // Continuous concert grand velocity curve with realistic pp->fff dynamic range (~36 dB):
-  // Soft accompaniment sits warmly underneath while forte melodies sing cleanly on top.
+  // Continuous concert grand velocity curve driven by real-time `piano_dynamics` (0..1):
+  // Low dynamics = gentle intimate compression; high dynamics = wide concert-hall pp->fff range.
   let vel_norm = rt_clamp(vel.to_double() / 127.0, 0.04, 1.0)
   let layer_span = rt_max((z.vel_hi - z.vel_lo).to_double(), 1.0)
   let layer_pos = rt_clamp((vel - z.vel_lo).to_double() / layer_span, 0.0, 1.0)
@@ -715,7 +840,10 @@ fn RealtimeSynth::trigger_piano_zone(
   // where dual-layer crossfade (xfade_w -> 0.5) takes over, eliminating step dips at layer edges.
   let tilt_scale = 1.0 - rt_clamp(xfade_w * 2.0, 0.0, 1.0)
   let intra_gain = 1.0 + (layer_pos - 0.5) * 0.22 * tilt_scale
-  let vel_curve = (0.06 + 0.94 * vel_norm.pow(1.62)) * intra_gain
+  let dyn_eff = if c_prog == 2 { rt_clamp(self.piano_dynamics - 0.18, 0.10, 1.0) } else { self.piano_dynamics }
+  let dyn_floor = 0.26 - dyn_eff * 0.22
+  let dyn_exp = 0.95 + dyn_eff * 1.05
+  let vel_curve = (dyn_floor + (1.0 - dyn_floor) * vel_norm.pow(dyn_exp)) * intra_gain
   let base_gain = vel_curve * gain_trim * 1.18
 
   // Crisp velocity-dependent hammer strike attack (0.8 ms ff -> 3.0 ms pp)
@@ -730,31 +858,49 @@ fn RealtimeSynth::trigger_piano_zone(
   let rel_samples = rt_max((rel_ms * 0.001) * self.sample_rate, 64.0)
   let rel_mul = (-6.907755278982137 / rel_samples).exp()
 
-  // Silky NOIRE Pure concert-grand brightness sweep: hushed & velvet-warm at pp, singing & open at ff
-  let is_bright = self.channels[ch].program == 1
-  let bright_boost = if is_bright { 1600.0 } else { 0.0 }
+  // Continuous brightness sweep driven by `piano_color` (0..1) + GM program character:
+  //   Program 0 (Acoustic Grand)  -> exact user Piano Studio color
+  //   Program 1 (Bright Acoustic) -> +0.26 extra crystalline stage brilliance
+  //   Program 2 (Electric Grand)  -> +0.16 punchy CP-80 upper-mid attack
+  //   Program 3 (Honky-Tonk)      -> +0.14 vintage bright presence
+  let prog_color_offset = if c_prog == 1 {
+    0.26
+  } else if c_prog == 2 {
+    0.16
+  } else if c_prog == 3 {
+    0.14
+  } else {
+    0.0
+  }
+  let eff_color = rt_clamp(self.piano_color + prog_color_offset, 0.0, 1.0)
   let pitch_bright = rt_clamp((pitch - 21).to_double() / 87.0, 0.0, 1.0)
+  let atk_base = 900.0 + eff_color * 2600.0
+  let atk_span = 11500.0 + eff_color * 8200.0
+  let atk_exp = 1.80 - eff_color * 0.55
   let fc_atk = rt_clamp(
-    (1100.0 + bright_boost + vel_norm.pow(1.75) * 15800.0 + pitch_bright * 1500.0) * rr_bright,
-    1050.0,
-    18500.0,
+    (atk_base + vel_norm.pow(atk_exp) * atk_span + pitch_bright * (1400.0 + eff_color * 1800.0)) * rr_bright,
+    900.0,
+    20000.0,
   )
+  let sus_base = 520.0 + eff_color * 1650.0
+  let sus_span = 2800.0 + eff_color * 6200.0
+  let sus_cap = 4200.0 + eff_color * 9200.0
   let fc_sus = rt_clamp(
-    (580.0 + bright_boost * 0.5 + vel_norm.pow(1.45) * 3500.0 + pitch_bright * 950.0) * rr_bright,
-    560.0,
-    5200.0,
+    (sus_base + vel_norm.pow(1.45 - eff_color * 0.30) * sus_span + pitch_bright * (900.0 + eff_color * 1500.0)) * rr_bright,
+    500.0,
+    sus_cap,
   )
-  let fc_rel = rt_clamp(400.0 + (pitch - 21).to_double() * 5.2, 380.0, 920.0)
+  let fc_rel = rt_clamp(400.0 + eff_color * 220.0 + (pitch - 21).to_double() * 6.0, 380.0, 1350.0)
 
-  let lpf_atk_alpha = if fc_atk >= 18500.0 {
+  let lpf_atk_alpha = if fc_atk >= 19500.0 {
     1.0
   } else {
     rt_clamp(1.0 - (-rt_two_pi * fc_atk * self.inv_sr).exp(), 0.01, 1.0)
   }
   let lpf_sus_alpha = rt_clamp(1.0 - (-rt_two_pi * fc_sus * self.inv_sr).exp(), 0.01, lpf_atk_alpha)
   let lpf_rel_alpha = rt_clamp(1.0 - (-rt_two_pi * fc_rel * self.inv_sr).exp(), 0.008, 0.45)
-  // Brightness decay time constant (~0.15s ff -> ~0.30s pp)
-  let bright_tau = 0.15 + 0.15 * (1.0 - vel_norm)
+  // Brightness decay time constant scales smoothly with color (~0.15s warm -> ~0.35s bright)
+  let bright_tau = (0.14 + eff_color * 0.22) + (0.14 + eff_color * 0.12) * (1.0 - vel_norm)
   let lpf_env_mul = (-self.inv_sr / bright_tau).exp()
 
   // Subtle ff hammer felt compression & string-tension harmonic warmth (first ~85 ms on loud strikes)
@@ -1123,7 +1269,7 @@ pub fn RealtimeSynth::note_on(self : RealtimeSynth, ch : Int, pitch : Int, veloc
   }
 
   let mut triggered_sample = false
-  let is_piano_prog = ch != 9 && c.bank != 128 && (c.program == 0 || c.program == 1)
+  let is_piano_prog = ch != 9 && c.bank != 128 && c.program >= 0 && c.program <= 3
   if is_piano_prog {
     match self.piano {
       Some(pbank) => {

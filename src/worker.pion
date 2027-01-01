@@ -12,6 +12,7 @@ pub enum Cmd {
   ProgramChange(Int, Int, Int)     // (channel, bank, program)
   TrackVolume(Int, Int)            // (channel/slot, volume_pct 0..150)
   MasterVolume(Int)                // (volume_pct 0..150)
+  PianoParam(Int, Int)             // (param_id 0..6, value 0..100 or preset 0..4)
   MetronomeClick(Bool)             // (accent)
   AllNotesOff
   SaveSettings(String)             // JSON StudioSettings payload
@@ -77,6 +78,7 @@ pub fn format_audio_wire(cmd : Cmd) -> Option[String] {
     Cmd::ProgramChange(ch, bank, prog) => Some("__MUJICA_AUDIO__:PROG:\{ch}:\{bank}:\{prog}")
     Cmd::TrackVolume(ch, pct) => Some("__MUJICA_AUDIO__:VOL:\{ch}:\{pct}")
     Cmd::MasterVolume(pct) => Some("__MUJICA_AUDIO__:MASTER:\{pct}")
+    Cmd::PianoParam(param_id, value) => Some("__MUJICA_AUDIO__:PIANO:\{param_id}:\{value}")
     Cmd::MetronomeClick(accent) => {
       let a = if accent { 1 } else { 0 }
       Some("__MUJICA_AUDIO__:CLICK:\{a}")
@@ -102,6 +104,7 @@ pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
     Cmd::ProgramChange(_, _, _) => ()
     Cmd::TrackVolume(_, _) => ()
     Cmd::MasterVolume(_) => ()
+    Cmd::PianoParam(_, _) => ()
     Cmd::MetronomeClick(_) => ()
     Cmd::AllNotesOff => ()
     Cmd::SaveSettings(json) => emit(Ev::SettingsSaved(json))
