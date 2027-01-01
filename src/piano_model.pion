@@ -1,0 +1,498 @@
+// TruePianos-inspired Hybrid Acoustic Piano Physical Modeling DSP Modules.
+// Pure-Pion, zero heap allocations in the real-time audio callback:
+//   1. SympatheticResonator : 24-mode (12 pitch classes x fundamental + octave harmonic)
+//                             tuned string resonance matrix driven by sustain pedal depth
+//                             and currently held keys.
+//   2. SoundboardBody       : 3-band stereo spruce soundboard modal resonator (biquad peaks)
+//                             with slight L/R modal detuning for natural acoustic width.
+//   3. PianoMechanics       : lightweight real-time hammer felt thump & key-off damper noise.
+
+let pm_two_pi : Double = 6.283185307179586
+
+fn pm_clamp(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Standard Audio EQ Cookbook peaking EQ biquad filter (zero allocations during process).
+pub struct StereoBiquad {
+  b0_l : Double
+  b1_l : Double
+  b2_l : Double
+  a1_l : Double
+  a2_l : Double
+  b0_r : Double
+  b1_r : Double
+  b2_r : Double
+  a1_r : Double
+  a2_r : Double
+  mut x1_l : Double
+  mut x2_l : Double
+  mut y1_l : Double
+  mut y2_l : Double
+  mut x1_r : Double
+  mut x2_r : Double
+  mut y1_r : Double
+  mut y2_r : Double
+}
+
+fn peaking_coeffs(sr : Double, freq : Double, q : Double, gain_db : Double) -> (Double, Double, Double, Double, Double) {
+  let fc = pm_clamp(freq, 20.0, sr * 0.45)
+  let w0 = pm_two_pi * fc / sr
+  let cos_w0 = w0.cos()
+  let sin_w0 = w0.sin()
+  let alpha = sin_w0 / (2.0 * pm_clamp(q, 0.2, 20.0))
+  let a = (10.0).pow(gain_db / 40.0)
+
+  let b0 = 1.0 + alpha * a
+  let b1 = -2.0 * cos_w0
+  let b2 = 1.0 - alpha * a
+  let a0 = 1.0 + alpha / a
+  let a1 = -2.0 * cos_w0
+  let a2 = 1.0 - alpha / a
+  let inv_a0 = 1.0 / a0
+  (b0 * inv_a0, b1 * inv_a0, b2 * inv_a0, a1 * inv_a0, a2 * inv_a0)
+}
+
+pub fn new_stereo_peaking(
+  sr : Double,
+  freq_l : Double,
+  freq_r : Double,
+  q : Double,
+  gain_db : Double,
+) -> StereoBiquad {
+  let (b0_l, b1_l, b2_l, a1_l, a2_l) = peaking_coeffs(sr, freq_l, q, gain_db)
+  let (b0_r, b1_r, b2_r, a1_r, a2_r) = peaking_coeffs(sr, freq_r, q, gain_db)
+  StereoBiquad::{
+    b0_l, b1_l, b2_l, a1_l, a2_l,
+    b0_r, b1_r, b2_r, a1_r, a2_r,
+    x1_l: 0.0, x2_l: 0.0, y1_l: 0.0, y2_l: 0.0,
+    x1_r: 0.0, x2_r: 0.0, y1_r: 0.0, y2_r: 0.0,
+  }
+}
+
+pub fn StereoBiquad::clear(self : StereoBiquad) -> Unit {
+  self.x1_l = 0.0
+  self.x2_l = 0.0
+  self.y1_l = 0.0
+  self.y2_l = 0.0
+  self.x1_r = 0.0
+  self.x2_r = 0.0
+  self.y1_r = 0.0
+  self.y2_r = 0.0
+}
+
+/// 3-band stereo spruce soundboard modal resonator + upper-mid nasal dip.
+pub struct SoundboardBody {
+  modal_low : StereoBiquad    // ~112/118 Hz grand rim & cavity fullness
+  modal_warm : StereoBiquad   // ~275/292 Hz spruce soundboard warmth
+  modal_sing : StereoBiquad   // ~640/675 Hz singing mid-wood core
+  modal_tame : StereoBiquad   // ~1950/2080 Hz gentle boxiness taming
+}
+
+pub fn SoundboardBody::new(sr : Double) -> SoundboardBody {
+  SoundboardBody::{
+    modal_low: new_stereo_peaking(sr, 112.0, 118.0, 1.05, 2.2),
+    modal_warm: new_stereo_peaking(sr, 275.0, 292.0, 1.35, 1.7),
+    modal_sing: new_stereo_peaking(sr, 640.0, 675.0, 1.55, 1.1),
+    modal_tame: new_stereo_peaking(sr, 1950.0, 2080.0, 1.20, -0.8),
+  }
+}
+
+pub fn SoundboardBody::clear(self : SoundboardBody) -> Unit {
+  self.modal_low.clear()
+  self.modal_warm.clear()
+  self.modal_sing.clear()
+  self.modal_tame.clear()
+}
+
+fn biquad_process_block(
+  f : StereoBiquad,
+  buf_l : Array[Double],
+  buf_r : Array[Double],
+  frames : Int,
+) -> Unit {
+  let b0_l = f.b0_l; let b1_l = f.b1_l; let b2_l = f.b2_l; let a1_l = f.a1_l; let a2_l = f.a2_l
+  let b0_r = f.b0_r; let b1_r = f.b1_r; let b2_r = f.b2_r; let a1_r = f.a1_r; let a2_r = f.a2_r
+  let mut x1_l = f.x1_l; let mut x2_l = f.x2_l; let mut y1_l = f.y1_l; let mut y2_l = f.y2_l
+  let mut x1_r = f.x1_r; let mut x2_r = f.x2_r; let mut y1_r = f.y1_r; let mut y2_r = f.y2_r
+  let mut i = 0
+  while i < frames {
+    let xl = buf_l[i]
+    let yl = b0_l * xl + b1_l * x1_l + b2_l * x2_l - a1_l * y1_l - a2_l * y2_l
+    x2_l = x1_l; x1_l = xl; y2_l = y1_l; y1_l = yl
+    buf_l[i] = yl
+
+    let xr = buf_r[i]
+    let yr = b0_r * xr + b1_r * x1_r + b2_r * x2_r - a1_r * y1_r - a2_r * y2_r
+    x2_r = x1_r; x1_r = xr; y2_r = y1_r; y1_r = yr
+    buf_r[i] = yr
+    i += 1
+  }
+  f.x1_l = x1_l; f.x2_l = x2_l; f.y1_l = y1_l; f.y2_l = y2_l
+  f.x1_r = x1_r; f.x2_r = x2_r; f.y1_r = y1_r; f.y2_r = y2_r
+}
+
+/// Process stereo buffers `buf_l[0..frames]` and `buf_r[0..frames]` in-place (zero allocations).
+pub fn SoundboardBody::process_block(
+  self : SoundboardBody,
+  buf_l : Array[Double],
+  buf_r : Array[Double],
+  frames : Int,
+) -> Unit {
+  biquad_process_block(self.modal_low, buf_l, buf_r, frames)
+  biquad_process_block(self.modal_warm, buf_l, buf_r, frames)
+  biquad_process_block(self.modal_sing, buf_l, buf_r, frames)
+  biquad_process_block(self.modal_tame, buf_l, buf_r, frames)
+}
+
+/// 24-mode Sympathetic String Resonance Matrix (12 pitch classes x 2 octaves: C3..B3 + C4..B4).
+/// Each resonator is a strictly stable 2-pole tuned string resonator whose damping radius `r`
+/// responds continuously to sustain pedal depth and currently held keys (undamped strings).
+pub struct SympatheticResonator {
+  sample_rate : Double
+  cos_w : Array[Double]      // 24 precomputed cos(2*pi*f/sr)
+  pan_l : Array[Double]      // 24 stereo L weights
+  pan_r : Array[Double]      // 24 stereo R weights
+  r_cur : Array[Double]      // 24 smoothed pole radii (strictly < 0.9995)
+  y1 : Array[Double]         // 24 resonator state y[n-1]
+  y2 : Array[Double]         // 24 resonator state y[n-2]
+  held_pc : Array[Int]       // 12 pitch-class held note counters
+  mut hp_x1 : Double         // Input DC-blocking / sub-bass high-pass state
+  mut hp_y1 : Double
+  mut tail_samples : Int
+}
+
+pub fn SympatheticResonator::new(sr : Double) -> SympatheticResonator {
+  let cos_w : Array[Double] = []
+  let pan_l : Array[Double] = []
+  let pan_r : Array[Double] = []
+  let r_cur : Array[Double] = []
+  let y1 : Array[Double] = []
+  let y2 : Array[Double] = []
+  // 24 modes: MIDI 48..59 (C3..B3) and MIDI 60..71 (C4..B4) with realistic slight piano stretch
+  let mut i = 0
+  while i < 24 {
+    let midi = 48 + i
+    // Subtle Railsback stretch (+0.4 cents/semitone above C4) for realistic beating
+    let stretch_cents = (midi - 60).to_double() * 0.35
+    let freq = 440.0 * (2.0).pow(((midi - 69).to_double() + stretch_cents / 100.0) / 12.0)
+    let w = pm_two_pi * pm_clamp(freq, 40.0, sr * 0.42) / sr
+    cos_w.push(w.cos())
+    // Spread string modes gently across the stereo field (bass-left -> treble-right)
+    let pan = ((i.to_double() / 23.0) * 2.0 - 1.0) * 0.45
+    let ang = (pan + 1.0) * 0.7853981633974483
+    pan_l.push(ang.cos())
+    pan_r.push(ang.sin())
+    r_cur.push(0.985)
+    y1.push(0.0)
+    y2.push(0.0)
+    i += 1
+  }
+  let held_pc : Array[Int] = []
+  i = 0
+  while i < 12 {
+    held_pc.push(0)
+    i += 1
+  }
+  SympatheticResonator::{
+    sample_rate: sr,
+    cos_w,
+    pan_l,
+    pan_r,
+    r_cur,
+    y1,
+    y2,
+    held_pc,
+    hp_x1: 0.0,
+    hp_y1: 0.0,
+    tail_samples: 0,
+  }
+}
+
+pub fn SympatheticResonator::clear(self : SympatheticResonator) -> Unit {
+  let mut i = 0
+  while i < 24 {
+    self.y1[i] = 0.0
+    self.y2[i] = 0.0
+    self.r_cur[i] = 0.985
+    i += 1
+  }
+  i = 0
+  while i < 12 {
+    self.held_pc[i] = 0
+    i += 1
+  }
+  self.hp_x1 = 0.0
+  self.hp_y1 = 0.0
+  self.tail_samples = 0
+}
+
+pub fn SympatheticResonator::set_held_pitch_classes(
+  self : SympatheticResonator,
+  counts : Array[Int],
+) -> Unit {
+  let mut i = 0
+  while i < 12 {
+    self.held_pc[i] = counts[i]
+    i += 1
+  }
+}
+
+/// Process sympathetic string resonance for a block of piano audio.
+/// Reads `in_l`/`in_r` and adds the stereo sympathetic shimmer directly into `out_l`/`out_r`.
+/// `pedal_depth` is in `0.0..1.0` (continuous CC64 sustain depth).
+pub fn SympatheticResonator::process_block(
+  self : SympatheticResonator,
+  in_l : Array[Double],
+  in_r : Array[Double],
+  out_l : Array[Double],
+  out_r : Array[Double],
+  frames : Int,
+  pedal_depth : Double,
+  has_piano_input : Bool,
+) -> Unit {
+  if has_piano_input {
+    self.tail_samples = (self.sample_rate * 2.2).round().to_int()
+  }
+  if self.tail_samples <= 0 {
+    return
+  }
+
+  let sr_scale = 48000.0 / self.sample_rate
+  let ped = pm_clamp(pedal_depth, 0.0, 1.0)
+  // Smooth pole radius toward target once per block (128 samples ~= 2.6ms, click-free)
+  // Unpedaled damped string: fast decay (~40ms). Held key or sustained: lush ~1.6-2.2s ring.
+  let r_damped = (0.984).pow(sr_scale)
+  let r_held_max = (0.99928).pow(sr_scale)
+  let r_ped_max = (0.99944).pow(sr_scale)
+
+  let mut m = 0
+  while m < 24 {
+    let pc = m % 12
+    let is_held = self.held_pc[pc] > 0
+    // Also subtly excite the perfect fifth above a held key (harmonic 3 -> pc + 7)
+    let fifth_held = self.held_pc[(pc + 5) % 12] > 0
+    let mut r_target = r_damped
+    if ped > 0.08 {
+      let ped_curve = pm_clamp((ped - 0.08) / 0.92, 0.0, 1.0)
+      let ped_r = r_damped + (r_ped_max - r_damped) * ped_curve.pow(0.45)
+      if ped_r > r_target { r_target = ped_r }
+    }
+    if is_held {
+      if r_held_max > r_target { r_target = r_held_max }
+    } else if fifth_held {
+      let fifth_r = r_damped + (r_held_max - r_damped) * 0.72
+      if fifth_r > r_target { r_target = fifth_r }
+    }
+    // Smooth radius transition to avoid zipper clicks on pedal lift/press
+    self.r_cur[m] = self.r_cur[m] + 0.35 * (r_target - self.r_cur[m])
+    m += 1
+  }
+
+  // Output wet mix scales naturally with pedal depth + held-string presence
+  let mut any_held = false
+  let mut pc_i = 0
+  while pc_i < 12 {
+    if self.held_pc[pc_i] > 0 { any_held = true }
+    pc_i += 1
+  }
+  let symp_gain = 0.022 * (0.28 * (if any_held { 1.0 } else { 0.0 }) + 0.85 * ped)
+  if symp_gain < 0.0005 && !has_piano_input {
+    self.clear()
+    return
+  }
+
+  let cos_w = self.cos_w
+  let pan_l = self.pan_l
+  let pan_r = self.pan_r
+  let r_cur = self.r_cur
+  let y1 = self.y1
+  let y2 = self.y2
+  let mut hp_x1 = self.hp_x1
+  let mut hp_y1 = self.hp_y1
+
+  let mut f = 0
+  while f < frames {
+    // Mono sum -> 1st-order HPF (~90Hz) to keep bass mud out of sympathetic shimmer
+    let mono = (in_l[f] + in_r[f]) * 0.5
+    let hp = mono - hp_x1 + 0.988 * hp_y1
+    hp_x1 = mono
+    hp_y1 = hp
+
+    let mut sum_l = 0.0
+    let mut sum_r = 0.0
+    m = 0
+    while m < 24 {
+      let r = r_cur[m]
+      // Normalize resonant peak gain via (1 - r) so Q changes never explode amplitude
+      let x_in = hp * (1.0 - r) * 1.65
+      let y0 = x_in + 2.0 * r * cos_w[m] * y1[m] - r * r * y2[m]
+      y2[m] = y1[m]
+      y1[m] = y0
+      // Higher octave modes slightly softer for warm acoustic balance
+      let oct_w = if m >= 12 { 0.62 } else { 1.0 }
+      let s_out = y0 * oct_w
+      sum_l = sum_l + s_out * pan_l[m]
+      sum_r = sum_r + s_out * pan_r[m]
+      m += 1
+    }
+
+    out_l[f] = out_l[f] + sum_l * symp_gain
+    out_r[f] = out_r[f] + sum_r * symp_gain
+    f += 1
+  }
+
+  self.hp_x1 = hp_x1
+  self.hp_y1 = hp_y1
+  self.tail_samples -= frames
+  if self.tail_samples < 0 { self.tail_samples = 0 }
+}
+
+/// Lightweight real-time mechanical piano noise generator:
+///   - Subtle wooden hammer felt thump on note-on (12..22ms low-passed pulse)
+///   - Subtle felt damper brush on key-off (22..32ms band-limited noise proportional to residual energy)
+pub struct PianoMechanics {
+  sample_rate : Double
+  mut rng : Int
+  // Hammer thump voice
+  mut ham_env : Double
+  mut ham_mul : Double
+  mut ham_lp : Double
+  mut ham_alpha : Double
+  mut ham_gain_l : Double
+  mut ham_gain_r : Double
+  // Key-off damper noise voice
+  mut off_env : Double
+  mut off_mul : Double
+  mut off_lp : Double
+  mut off_hp : Double
+  mut off_gain_l : Double
+  mut off_gain_r : Double
+}
+
+pub fn PianoMechanics::new(sr : Double) -> PianoMechanics {
+  PianoMechanics::{
+    sample_rate: sr,
+    rng: 0x51A9F321,
+    ham_env: 0.0,
+    ham_mul: 0.99,
+    ham_lp: 0.0,
+    ham_alpha: 0.05,
+    ham_gain_l: 0.0,
+    ham_gain_r: 0.0,
+    off_env: 0.0,
+    off_mul: 0.99,
+    off_lp: 0.0,
+    off_hp: 0.0,
+    off_gain_l: 0.0,
+    off_gain_r: 0.0,
+  }
+}
+
+pub fn PianoMechanics::clear(self : PianoMechanics) -> Unit {
+  self.ham_env = 0.0
+  self.ham_lp = 0.0
+  self.off_env = 0.0
+  self.off_lp = 0.0
+  self.off_hp = 0.0
+}
+
+pub fn PianoMechanics::is_active(self : PianoMechanics) -> Bool {
+  self.ham_env >= 0.0005 || self.off_env >= 0.0005
+}
+
+pub fn PianoMechanics::trigger_hammer(
+  self : PianoMechanics,
+  pitch : Int,
+  vel_norm : Double,
+) -> Unit {
+  // Subtle wooden action thump: louder on firmer keystrokes, pitch-mapped stereo position
+  let thump_s = 0.016
+  let thump_samples = if thump_s * self.sample_rate < 32.0 { 32.0 } else { thump_s * self.sample_rate }
+  self.ham_env = 1.0
+  self.ham_mul = (-6.907755278982137 / thump_samples).exp()
+  let fc = pm_clamp(150.0 + (pitch - 21).to_double() * 2.8 + vel_norm * 140.0, 140.0, 560.0)
+  self.ham_alpha = pm_clamp(1.0 - (-pm_two_pi * fc / self.sample_rate).exp(), 0.005, 0.35)
+  let pan = pm_clamp(((pitch - 60).to_double() / 48.0) * 0.25, -0.25, 0.25)
+  let ang = (pan + 1.0) * 0.7853981633974483
+  let g = 0.024 * vel_norm.pow(1.35)
+  self.ham_gain_l = g * ang.cos()
+  self.ham_gain_r = g * ang.sin()
+}
+
+pub fn PianoMechanics::trigger_key_off(
+  self : PianoMechanics,
+  pitch : Int,
+  residual_env : Double,
+) -> Unit {
+  // Only audible when damper drops onto a vibrating string (MIDI < 90)
+  if pitch >= 90 || residual_env < 0.04 {
+    return
+  }
+  let dur_s = 0.026
+  let samples = if dur_s * self.sample_rate < 48.0 { 48.0 } else { dur_s * self.sample_rate }
+  self.off_env = 1.0
+  self.off_mul = (-6.907755278982137 / samples).exp()
+  let pan = pm_clamp(((pitch - 60).to_double() / 48.0) * 0.25, -0.25, 0.25)
+  let ang = (pan + 1.0) * 0.7853981633974483
+  let g = 0.008 * pm_clamp(residual_env, 0.0, 1.0)
+  self.off_gain_l = g * ang.cos()
+  self.off_gain_r = g * ang.sin()
+}
+
+pub fn PianoMechanics::process_block(
+  self : PianoMechanics,
+  out_l : Array[Double],
+  out_r : Array[Double],
+  frames : Int,
+) -> Unit {
+  if self.ham_env < 0.0005 && self.off_env < 0.0005 {
+    return
+  }
+  let mut rng = self.rng
+  let mut ham_env = self.ham_env
+  let ham_mul = self.ham_mul
+  let mut ham_lp = self.ham_lp
+  let ham_alpha = self.ham_alpha
+  let hgl = self.ham_gain_l
+  let hgr = self.ham_gain_r
+
+  let mut off_env = self.off_env
+  let off_mul = self.off_mul
+  let mut off_lp = self.off_lp
+  let mut off_hp = self.off_hp
+  let ogl = self.off_gain_l
+  let ogr = self.off_gain_r
+
+  let mut f = 0
+  while f < frames {
+    rng = (rng * 1664525 + 1013904223) & 0x7FFFFFFF
+    let nz = (rng.to_double() / 1073741824.0) - 1.0
+
+    if ham_env >= 0.0005 {
+      ham_lp = ham_lp + ham_alpha * (nz - ham_lp)
+      let h = ham_lp * ham_env
+      out_l[f] = out_l[f] + h * hgl
+      out_r[f] = out_r[f] + h * hgr
+      ham_env = ham_env * ham_mul
+    }
+
+    if off_env >= 0.0005 {
+      // Soft band-pass felt damper brush (~300..1600 Hz)
+      off_lp = off_lp + 0.14 * (nz - off_lp)
+      off_hp = off_hp + 0.025 * (off_lp - off_hp)
+      let d = (off_lp - off_hp) * off_env
+      out_l[f] = out_l[f] + d * ogl
+      out_r[f] = out_r[f] + d * ogr
+      off_env = off_env * off_mul
+    }
+    f += 1
+  }
+
+  self.rng = rng
+  self.ham_env = if ham_env < 0.0005 { 0.0 } else { ham_env }
+  self.ham_lp = ham_lp
+  self.off_env = if off_env < 0.0005 { 0.0 } else { off_env }
+  self.off_lp = off_lp
+  self.off_hp = off_hp
+}

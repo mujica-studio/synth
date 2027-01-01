@@ -31,6 +31,7 @@ struct ChannelState {
   mut pan : Double         // CC 10 (-1..1)
   mut reverb : Double      // CC 91 (0..1)
   mut sustain : Bool       // CC 64 >= 64
+  mut sustain_val : Double // Continuous CC 64 depth (0..1) for half-pedaling & sympathetic resonance
   mut track_vol : Double   // Mixer track slider (0..1.5)
   mut preset_idx : Int     // Cached SF2 preset index (-1 = unresolved)
 }
@@ -44,6 +45,7 @@ fn new_channel_state(ch : Int) -> ChannelState {
     pan: 0.0,
     reverb: 0.24,
     sustain: false,
+    sustain_val: 0.0,
     track_vol: 1.0,
     preset_idx: -1,
   }
@@ -53,6 +55,7 @@ struct Voice {
   mut active : Bool
   // 0 = GM wavetable fallback, 1 = SF2 mono sampler, 2 = dedicated multi-velocity stereo piano
   mut source_kind : Int
+  mut is_piano : Bool
   mut channel : Int
   mut pitch : Int
   mut age : Int
@@ -66,6 +69,10 @@ struct Voice {
   mut loop_start : Int
   mut loop_end : Int
   mut loop_mode : Int
+  // Dual-layer velocity crossfade (for seamless transitions between sampled piano layers)
+  mut pos2 : Double
+  mut sample_end2 : Int
+  mut xfade_w : Double
   // GM wavetable fallback oscillator state
   mut ph1 : Double
   mut ph2 : Double
@@ -89,10 +96,16 @@ struct Voice {
   mut dec_mul : Double
   mut sus_level : Double
   mut rel_mul : Double
-  // Per-voice 1-pole low-pass filter (stereo L/R)
+  mut base_rel_mul : Double
+  // Per-voice dynamic 1-pole low-pass filter (stereo L/R) + hammer brightness decay & felt nonlinearity
   mut lpf_z : Double
   mut lpf_zr : Double
   mut lpf_alpha : Double
+  mut lpf_target : Double
+  mut lpf_rel_alpha : Double
+  mut lpf_env_mul : Double
+  mut drive_env : Double
+  mut drive_mul : Double
   // Mixing
   mut base_gain : Double
   mut zone_pan : Double
@@ -106,6 +119,7 @@ fn empty_voice() -> Voice {
   Voice::{
     active: false,
     source_kind: 0,
+    is_piano: false,
     channel: 0,
     pitch: 60,
     age: 0,
@@ -118,6 +132,9 @@ fn empty_voice() -> Voice {
     loop_start: 0,
     loop_end: 0,
     loop_mode: 0,
+    pos2: 0.0,
+    sample_end2: 0,
+    xfade_w: 0.0,
     ph1: 0.0,
     ph2: 0.0,
     ph3: 0.0,
@@ -139,9 +156,15 @@ fn empty_voice() -> Voice {
     dec_mul: 0.999,
     sus_level: 0.5,
     rel_mul: 0.999,
+    base_rel_mul: 0.999,
     lpf_z: 0.0,
     lpf_zr: 0.0,
     lpf_alpha: 1.0,
+    lpf_target: 1.0,
+    lpf_rel_alpha: 0.25,
+    lpf_env_mul: 0.999,
+    drive_env: 0.0,
+    drive_mul: 0.999,
     base_gain: 0.0,
     zone_pan: 0.0,
     gain_l: 0.0,
@@ -298,7 +321,7 @@ fn clear_reverb(rev : StereoReverb) -> Unit {
   rev.tail_samples = 0
 }
 
-/// Real-time 16-channel polyphonic SoundFont2 + GM synthesizer.
+/// Real-time 16-channel polyphonic SoundFont2 + GM + Hybrid Physical Modeling Piano synthesizer.
 pub struct RealtimeSynth {
   pub sample_rate : Double
   inv_sr : Double
@@ -306,10 +329,16 @@ pub struct RealtimeSynth {
   voices : Array[Voice]
   sine_tbl : Array[Double]
   reverb : StereoReverb
+  sympathetic : SympatheticResonator
+  soundboard : SoundboardBody
+  mechanics : PianoMechanics
   pub out_l : Array[Double]
   pub out_r : Array[Double]
   rev_l : Array[Double]
   rev_r : Array[Double]
+  piano_l : Array[Double]
+  piano_r : Array[Double]
+  held_pc_buf : Array[Int]
   mut sf2 : Option[Sf2Bank]
   mut piano : Option[PianoBank]
   mut master_gain : Double
@@ -359,12 +388,23 @@ pub fn RealtimeSynth::new(sample_rate : Double) -> RealtimeSynth {
   let out_r : Array[Double] = []
   let rev_l : Array[Double] = []
   let rev_r : Array[Double] = []
+  let piano_l : Array[Double] = []
+  let piano_r : Array[Double] = []
   i = 0
   while i < max_block_frames {
     out_l.push(0.0)
     out_r.push(0.0)
     rev_l.push(0.0)
     rev_r.push(0.0)
+    piano_l.push(0.0)
+    piano_r.push(0.0)
+    i += 1
+  }
+
+  let held_pc_buf : Array[Int] = []
+  i = 0
+  while i < 12 {
+    held_pc_buf.push(0)
     i += 1
   }
 
@@ -375,10 +415,16 @@ pub fn RealtimeSynth::new(sample_rate : Double) -> RealtimeSynth {
     voices,
     sine_tbl,
     reverb: new_stereo_reverb(sr),
+    sympathetic: SympatheticResonator::new(sr),
+    soundboard: SoundboardBody::new(sr),
+    mechanics: PianoMechanics::new(sr),
     out_l,
     out_r,
     rev_l,
     rev_r,
+    piano_l,
+    piano_r,
+    held_pc_buf,
     sf2: None,
     piano: None,
     master_gain: 0.90,
@@ -613,18 +659,22 @@ fn RealtimeSynth::trigger_sf2_zone(
 
   v.active = true
   v.source_kind = 1
+  v.is_piano = is_piano_ch
   v.channel = ch
   v.pitch = pitch
   v.age = self.age_counter
   v.held = true
   v.sustained = false
-  v.undamped = false
+  v.undamped = is_piano_ch && pitch >= 90 && !has_valid_loop
   v.pos = z.sample_start.to_double()
   v.step = rt_clamp(rate, 0.05, 16.0)
   v.sample_end = z.sample_end
   v.loop_start = z.loop_start
   v.loop_end = z.loop_end
   v.loop_mode = if has_valid_loop { z.loop_mode } else { 0 }
+  v.pos2 = 0.0
+  v.sample_end2 = 0
+  v.xfade_w = 0.0
 
   v.env_stage = 1
   v.env = 0.0
@@ -633,10 +683,16 @@ fn RealtimeSynth::trigger_sf2_zone(
   v.dec_mul = dec_mul
   v.sus_level = rt_clamp(z.sustain_level, 0.0005, 1.0)
   v.rel_mul = rel_mul
+  v.base_rel_mul = rel_mul
 
   v.lpf_z = 0.0
   v.lpf_zr = 0.0
   v.lpf_alpha = lpf_alpha
+  v.lpf_target = lpf_alpha
+  v.lpf_rel_alpha = rt_clamp(1.0 - (-rt_two_pi * 1100.0 * self.inv_sr).exp(), 0.01, 0.45)
+  v.lpf_env_mul = 1.0
+  v.drive_env = 0.0
+  v.drive_mul = 1.0
   v.base_gain = base_gain
   // Combine SF2 zone pan with gentle acoustic stereo spread if zone pan is centered
   v.zone_pan = if z.pan.abs() > 0.02 {
@@ -646,12 +702,17 @@ fn RealtimeSynth::trigger_sf2_zone(
   }
   v.zone_rev = z.reverb_send
   self.update_voice_mix(v)
+  if is_piano_ch {
+    self.mechanics.trigger_hammer(pitch, vel_norm)
+  }
 }
 
 fn RealtimeSynth::trigger_piano_zone(
   self : RealtimeSynth,
   bank : PianoBank,
   z : PianoZone,
+  z2_idx : Int,
+  xfade_w : Double,
   ch : Int,
   pitch : Int,
   vel : Int,
@@ -667,40 +728,81 @@ fn RealtimeSynth::trigger_piano_zone(
   let semitones = (pitch - z.root_pitch).to_double()
   let rate = (bank.sample_rate.to_double() * self.inv_sr) * (2.0).pow(semitones / 12.0)
 
-  // Smooth intra-layer velocity dynamics so transitions across sampled velocity layers
-  // (pp -> mp -> mf -> ff) feel continuous without harsh jumps.
+  // Continuous nonlinear velocity curve:
+  // Combines dual-layer crossfade with continuous dynamic hammer brightness and subtle ff tension,
+  // eliminating step jumps across velocity layers (TruePianos-style continuous response).
   let vel_norm = rt_clamp(vel.to_double() / 127.0, 0.04, 1.0)
   let layer_span = rt_max((z.vel_hi - z.vel_lo).to_double(), 1.0)
   let layer_pos = rt_clamp((vel - z.vel_lo).to_double() / layer_span, 0.0, 1.0)
   let gain_trim = (10.0).pow(z.gain_cb.to_double() / 200.0)
-  // Real multi-velocity recordings already carry natural loudness differences; apply
-  // a musical velocity curve + gentle intra-layer interpolation (0.76..1.10).
-  let vel_curve = (0.28 + 0.72 * vel_norm.pow(1.15)) * (0.80 + 0.28 * layer_pos)
-  let base_gain = vel_curve * gain_trim * 1.05
+  // Smooth continuous gain envelope: fade intra-layer tilt down to 1.0 right at the layer boundary
+  // where dual-layer crossfade (xfade_w -> 0.5) takes over, eliminating step dips at 32/33, 64/65, 96/97.
+  let tilt_scale = 1.0 - rt_clamp(xfade_w * 2.0, 0.0, 1.0)
+  let intra_gain = 1.0 + (layer_pos - 0.5) * 0.22 * tilt_scale
+  let vel_curve = (0.24 + 0.76 * vel_norm.pow(1.22)) * intra_gain
+  let base_gain = vel_curve * gain_trim * 1.04
 
-  // Crisp 1.8 ms de-click attack; natural sample decay plays through to sample end
-  let atk_samples = rt_max(0.0018 * self.sample_rate, 1.0)
-  // Pitch-graded damper release: bass strings damp slower (~380 ms), treble faster (~170 ms)
+  // Crisp velocity-dependent hammer strike attack (1.0 ms ff -> 3.4 ms pp)
+  let atk_ms = 3.4 - 2.4 * vel_norm
+  let atk_samples = rt_max((atk_ms * 0.001) * self.sample_rate, 1.0)
+  // Pitch-graded damper release: bass strings damp slower (~400 ms), treble faster (~175 ms)
   let rel_ms = if z.release_ms > 0 {
     z.release_ms.to_double()
   } else {
-    rt_clamp(380.0 - (pitch - 21).to_double() * 2.5, 165.0, 420.0)
+    rt_clamp(400.0 - (pitch - 21).to_double() * 2.6, 170.0, 440.0)
   }
   let rel_samples = rt_max((rel_ms * 0.001) * self.sample_rate, 64.0)
   let rel_mul = (-6.907755278982137 / rel_samples).exp()
 
-  // Gentle velocity-tracking brightness tilt: keep sampled overtones intact,
-  // warm up very soft pp touches and subtly brighten Program 1 (Bright Acoustic Piano).
+  // Time-varying dynamic hammer brightness filter:
+  // Real felt hammers compress nonlinearly at high velocity, exciting bright upper partials on
+  // attack that rapidly warm into a singing woody sustain, then darken as felt dampers touch.
   let is_bright = self.channels[ch].program == 1
-  let fc = if is_bright {
-    rt_clamp(6200.0 + vel_norm * 13500.0, 5000.0, 19500.0)
-  } else {
-    rt_clamp(4400.0 + vel_norm * 14500.0, 3800.0, 19000.0)
-  }
-  let lpf_alpha = if fc >= 18000.0 {
+  let bright_boost = if is_bright { 1600.0 } else { 0.0 }
+  let pitch_bright = rt_clamp((pitch - 21).to_double() / 87.0, 0.0, 1.0)
+  let fc_atk = rt_clamp(
+    1850.0 + bright_boost + vel_norm.pow(1.50) * 16800.0 + pitch_bright * 1800.0,
+    1800.0,
+    19600.0,
+  )
+  let fc_sus = rt_clamp(
+    920.0 + bright_boost * 0.5 + vel_norm.pow(1.30) * 3400.0 + pitch_bright * 1200.0,
+    900.0,
+    6200.0,
+  )
+  let fc_rel = rt_clamp(480.0 + (pitch - 21).to_double() * 6.5, 460.0, 1100.0)
+
+  let lpf_atk_alpha = if fc_atk >= 18500.0 {
     1.0
   } else {
-    rt_clamp(1.0 - (-rt_two_pi * fc * self.inv_sr).exp(), 0.005, 1.0)
+    rt_clamp(1.0 - (-rt_two_pi * fc_atk * self.inv_sr).exp(), 0.01, 1.0)
+  }
+  let lpf_sus_alpha = rt_clamp(1.0 - (-rt_two_pi * fc_sus * self.inv_sr).exp(), 0.01, lpf_atk_alpha)
+  let lpf_rel_alpha = rt_clamp(1.0 - (-rt_two_pi * fc_rel * self.inv_sr).exp(), 0.008, 0.45)
+  // Brightness decay time constant (~0.15s ff -> ~0.30s pp)
+  let bright_tau = 0.15 + 0.15 * (1.0 - vel_norm)
+  let lpf_env_mul = (-self.inv_sr / bright_tau).exp()
+
+  // Subtle ff hammer felt compression & string-tension harmonic warmth (first ~85 ms on loud strikes)
+  let drive_env = if vel_norm > 0.60 {
+    (vel_norm - 0.60) * 0.62
+  } else {
+    0.0
+  }
+  let drive_mul = (-self.inv_sr / 0.085).exp()
+
+  // Optional secondary velocity layer for seamless crossfading across layer boundaries
+  let mut pos2 = 0.0
+  let mut sample_end2 = 0
+  let mut w2 = 0.0
+  if xfade_w > 0.001 && z2_idx >= 0 && z2_idx < bank.zones.length() {
+    let z2 = bank.zones[z2_idx]
+    // Only crossfade when both layers share the same root_pitch so phase/pitch rate stay locked
+    if z2.root_pitch == z.root_pitch && z2.frame_count >= 2 {
+      pos2 = z2.start_frame.to_double()
+      sample_end2 = z2.start_frame + z2.frame_count
+      w2 = rt_clamp(xfade_w, 0.0, 0.5)
+    }
   }
 
   // Top register of a concert grand (MIDI >= 90, F#6+) has no dampers — notes ring naturally
@@ -708,6 +810,7 @@ fn RealtimeSynth::trigger_piano_zone(
 
   v.active = true
   v.source_kind = 2
+  v.is_piano = true
   v.channel = ch
   v.pitch = pitch
   v.age = self.age_counter
@@ -720,6 +823,9 @@ fn RealtimeSynth::trigger_piano_zone(
   v.loop_start = 0
   v.loop_end = 0
   v.loop_mode = 0
+  v.pos2 = pos2
+  v.sample_end2 = sample_end2
+  v.xfade_w = w2
 
   v.env_stage = 1
   v.env = 0.0
@@ -728,15 +834,23 @@ fn RealtimeSynth::trigger_piano_zone(
   v.dec_mul = 1.0
   v.sus_level = 1.0
   v.rel_mul = rel_mul
+  v.base_rel_mul = rel_mul
 
   v.lpf_z = 0.0
   v.lpf_zr = 0.0
-  v.lpf_alpha = lpf_alpha
+  v.lpf_alpha = lpf_atk_alpha
+  v.lpf_target = lpf_sus_alpha
+  v.lpf_rel_alpha = lpf_rel_alpha
+  v.lpf_env_mul = lpf_env_mul
+  v.drive_env = drive_env
+  v.drive_mul = drive_mul
+
   v.base_gain = base_gain
   // Preserve natural stereo microphone image; apply only subtle player-perspective spread
   v.zone_pan = rt_clamp(((pitch - 60).to_double() / 48.0) * 0.14, -0.14, 0.14)
   v.zone_rev = 0.08
   self.update_voice_mix(v)
+  self.mechanics.trigger_hammer(pitch, vel_norm)
 }
 
 fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : Int, vel : Int) -> Unit {
@@ -915,14 +1029,22 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
   let dec_samples = rt_max(dec_s * self.sample_rate, 16.0)
   let rel_samples = rt_max(rel_s * self.sample_rate, 48.0)
 
+  let is_piano_gm = !is_drum && fam == 0
+  let rel_mul = (-6.907755278982137 / rel_samples).exp()
+  let lpf_alpha = rt_clamp(1.0 - (-rt_two_pi * lpf_hz * self.inv_sr).exp(), 0.005, 1.0)
+
   v.active = true
   v.source_kind = 0
+  v.is_piano = is_piano_gm
   v.channel = ch
   v.pitch = pitch
   v.age = self.age_counter
   v.held = true
   v.sustained = false
   v.undamped = false
+  v.pos2 = 0.0
+  v.sample_end2 = 0
+  v.xfade_w = 0.0
 
   v.ph1 = 0.0
   v.ph2 = 0.0
@@ -945,11 +1067,17 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
   v.hold_left = 0
   v.dec_mul = (-6.907755278982137 / dec_samples).exp()
   v.sus_level = sus_lvl
-  v.rel_mul = (-6.907755278982137 / rel_samples).exp()
+  v.rel_mul = rel_mul
+  v.base_rel_mul = rel_mul
 
   v.lpf_z = 0.0
   v.lpf_zr = 0.0
-  v.lpf_alpha = rt_clamp(1.0 - (-rt_two_pi * lpf_hz * self.inv_sr).exp(), 0.005, 1.0)
+  v.lpf_alpha = lpf_alpha
+  v.lpf_target = lpf_alpha
+  v.lpf_rel_alpha = rt_clamp(1.0 - (-rt_two_pi * 1100.0 * self.inv_sr).exp(), 0.01, 0.45)
+  v.lpf_env_mul = 1.0
+  v.drive_env = 0.0
+  v.drive_mul = 1.0
   v.base_gain = 0.30 * vel_norm * vel_norm * pitch_scale
   v.zone_pan = if is_drum {
     0.0
@@ -958,6 +1086,9 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
   }
   v.zone_rev = 0.0
   self.update_voice_mix(v)
+  if is_piano_gm {
+    self.mechanics.trigger_hammer(pitch, vel_norm)
+  }
 }
 
 /// Trigger a note-on event on MIDI channel `ch` (0..15).
@@ -970,8 +1101,11 @@ pub fn RealtimeSynth::note_on(self : RealtimeSynth, ch : Int, pitch : Int, veloc
     return
   }
   let vel = if velocity > 127 { 127 } else { velocity }
+  let c = self.channels[ch]
 
-  // Softly release any already-held identical (ch, pitch) to prevent buildup
+  // Softly release any already-held identical (ch, pitch) to prevent buildup.
+  // When a piano key is re-struck with the sustain pedal depressed, let the previous
+  // string energy blend gently over ~300 ms instead of cutting dryly (pedaled re-strike).
   let mut i = 0
   while i < max_voices {
     let v = self.voices[i]
@@ -979,20 +1113,20 @@ pub fn RealtimeSynth::note_on(self : RealtimeSynth, ch : Int, pitch : Int, veloc
       v.held = false
       v.sustained = false
       v.env_stage = 5
-      v.rel_mul = (-6.907755278982137 / (0.045 * self.sample_rate)).exp()
+      let restrike_s = if v.is_piano && c.sustain_val >= 0.45 { 0.30 } else { 0.045 }
+      v.rel_mul = (-6.907755278982137 / (restrike_s * self.sample_rate)).exp()
     }
     i += 1
   }
 
   let mut triggered_sample = false
-  let c = self.channels[ch]
   let is_piano_prog = ch != 9 && c.bank != 128 && (c.program == 0 || c.program == 1)
   if is_piano_prog {
     match self.piano {
       Some(pbank) => {
-        let z_idx = piano_find_zone(pbank, pitch, vel)
+        let (z_idx, z2_idx, xfade_w) = piano_find_zone_pair(pbank, pitch, vel)
         if z_idx >= 0 && z_idx < pbank.zones.length() {
-          self.trigger_piano_zone(pbank, pbank.zones[z_idx], ch, pitch, vel)
+          self.trigger_piano_zone(pbank, pbank.zones[z_idx], z2_idx, xfade_w, ch, pitch, vel)
           triggered_sample = true
         }
       }
@@ -1030,12 +1164,25 @@ pub fn RealtimeSynth::note_on(self : RealtimeSynth, ch : Int, pitch : Int, veloc
   }
 }
 
-/// Release a note on MIDI channel `ch` (respects CC 64 sustain pedal and undamped top piano strings).
+/// Compute effective release multiplier for a voice given continuous CC 64 pedal depth (0..1).
+/// Half-pedaling (0.22..0.72) progressively lightens felt damper contact for up to ~8.5x longer tail.
+fn half_pedal_rel_mul(base_rel_mul : Double, sustain_val : Double) -> Double {
+  if sustain_val <= 0.22 {
+    base_rel_mul
+  } else {
+    let frac = rt_clamp((sustain_val - 0.22) / 0.50, 0.0, 1.0)
+    let stretch = 1.0 + 7.5 * frac * frac
+    base_rel_mul.pow(1.0 / stretch)
+  }
+}
+
+/// Release a note on MIDI channel `ch` (respects continuous CC 64 half-pedaling and undamped top strings).
 pub fn RealtimeSynth::note_off(self : RealtimeSynth, ch : Int, pitch : Int) -> Unit {
   if ch < 0 || ch >= 16 {
     return
   }
-  let sus = self.channels[ch].sustain
+  let c = self.channels[ch]
+  let sv = c.sustain_val
   let mut i = 0
   while i < max_voices {
     let v = self.voices[i]
@@ -1044,17 +1191,28 @@ pub fn RealtimeSynth::note_off(self : RealtimeSynth, ch : Int, pitch : Int) -> U
       if v.undamped {
         // High-register concert grand strings (MIDI >= 90) have no dampers; let them ring naturally
         ()
-      } else if sus {
+      } else if (v.is_piano && sv >= 0.72) || (!v.is_piano && c.sustain) {
+        // Full sustain pedal depressed: lift dampers completely (standard MIDI >= 64 for non-piano)
         v.sustained = true
-      } else {
+      } else if v.is_piano && sv >= 0.22 {
+        // Half-pedal zone: dampers lightly brush the strings for extended singing decay
+        v.sustained = false
+        v.rel_mul = half_pedal_rel_mul(v.base_rel_mul, sv)
         v.env_stage = 5
+      } else {
+        v.sustained = false
+        v.rel_mul = v.base_rel_mul
+        v.env_stage = 5
+        if v.is_piano {
+          self.mechanics.trigger_key_off(pitch, v.env)
+        }
       }
     }
     i += 1
   }
 }
 
-/// Handle a MIDI Control Change message (CC 0 bank, CC 7 vol, CC 10 pan, CC 11 expr, CC 64 sustain, CC 91 reverb, CC 120/123 panic).
+/// Handle a MIDI Control Change message (CC 0 bank, CC 7 vol, CC 10 pan, CC 11 expr, CC 64 continuous sustain, CC 91 reverb, CC 120/123 panic).
 pub fn RealtimeSynth::control_change(self : RealtimeSynth, ch : Int, cc : Int, value : Int) -> Unit {
   if ch < 0 || ch >= 16 {
     return
@@ -1077,18 +1235,53 @@ pub fn RealtimeSynth::control_change(self : RealtimeSynth, ch : Int, cc : Int, v
     c.expression = cc_val.to_double() / 127.0
     self.refresh_channel_voices(ch)
   } else if cc == 64 {
-    let down = cc_val >= 64
-    let was_down = c.sustain
-    c.sustain = down
+    let new_sv = cc_val.to_double() / 127.0
+    let prev_sv = c.sustain_val
+    c.sustain_val = new_sv
+    c.sustain = cc_val >= 64
     self.refresh_channel_voices(ch)
-    if was_down && !down {
-      // Release all voices held only by sustain pedal on this channel
+    if new_sv < 0.72 {
+      let mut damped_energy = 0.0
+      let mut damped_pitch = 60
       let mut i = 0
       while i < max_voices {
         let v = self.voices[i]
-        if v.active && v.channel == ch && v.sustained && !v.held {
-          v.sustained = false
-          v.env_stage = 5
+        if v.active && v.channel == ch && !v.held && !v.undamped {
+          if v.sustained {
+            // Transitioning out of full sustain -> half-pedal or full damper release.
+            // Non-piano channels preserve standard MIDI sustain threshold (CC 64 >= 64).
+            if v.is_piano || !c.sustain {
+              v.sustained = false
+              v.rel_mul = if v.is_piano {
+                half_pedal_rel_mul(v.base_rel_mul, new_sv)
+              } else {
+                v.base_rel_mul
+              }
+              v.env_stage = 5
+              if v.is_piano && new_sv < 0.22 && v.env > damped_energy {
+                damped_energy = v.env
+                damped_pitch = v.pitch
+              }
+            }
+          } else if v.env_stage == 5 && v.is_piano {
+            // Dynamically track half-pedal movement on already-releasing piano strings
+            v.rel_mul = half_pedal_rel_mul(v.base_rel_mul, new_sv)
+          }
+        }
+        i += 1
+      }
+      if prev_sv >= 0.22 && new_sv < 0.22 && damped_energy > 0.08 {
+        self.mechanics.trigger_key_off(damped_pitch, damped_energy * 0.75)
+      }
+    } else if prev_sv < 0.72 && new_sv >= 0.72 {
+      // Catching still-ringing piano strings by re-depressing pedal (re-pedaling / flutter pedal)
+      let mut i = 0
+      while i < max_voices {
+        let v = self.voices[i]
+        if v.active && v.channel == ch && v.is_piano && !v.held && !v.undamped && v.env_stage == 5 && v.env > 0.04 {
+          v.sustained = true
+          v.env_stage = if v.source_kind == 2 || v.env <= v.sus_level { 4 } else { 3 }
+          v.rel_mul = v.base_rel_mul
         }
         i += 1
       }
@@ -1102,8 +1295,9 @@ pub fn RealtimeSynth::control_change(self : RealtimeSynth, ch : Int, cc : Int, v
     c.expression = 1.0
     c.pan = 0.0
     c.reverb = 0.25
-    let was_down = c.sustain
+    let was_down = c.sustain || c.sustain_val >= 0.22
     c.sustain = false
+    c.sustain_val = 0.0
     self.refresh_channel_voices(ch)
     if was_down {
       let mut i = 0
@@ -1111,7 +1305,10 @@ pub fn RealtimeSynth::control_change(self : RealtimeSynth, ch : Int, cc : Int, v
         let v = self.voices[i]
         if v.active && v.channel == ch && v.sustained && !v.held {
           v.sustained = false
+          v.rel_mul = v.base_rel_mul
           v.env_stage = 5
+        } else if v.active && v.channel == ch && v.is_piano && !v.held && !v.undamped && v.env_stage == 5 {
+          v.rel_mul = v.base_rel_mul
         }
         i += 1
       }
@@ -1160,7 +1357,7 @@ pub fn RealtimeSynth::play_click(self : RealtimeSynth, accent : Bool) -> Unit {
   self.click_gain = if accent { 0.34 } else { 0.22 }
 }
 
-/// Immediately release/silence all voices and reset sustain pedals.
+/// Immediately release/silence all voices and reset sustain pedals and acoustic resonators.
 pub fn RealtimeSynth::all_notes_off(self : RealtimeSynth) -> Unit {
   let mut i = 0
   while i < max_voices {
@@ -1175,6 +1372,7 @@ pub fn RealtimeSynth::all_notes_off(self : RealtimeSynth) -> Unit {
   i = 0
   while i < 16 {
     self.channels[i].sustain = false
+    self.channels[i].sustain_val = 0.0
     i += 1
   }
   self.active_count = 0
@@ -1182,6 +1380,9 @@ pub fn RealtimeSynth::all_notes_off(self : RealtimeSynth) -> Unit {
   self.body_lp_l = 0.0
   self.body_lp_r = 0.0
   clear_reverb(self.reverb)
+  self.sympathetic.clear()
+  self.soundboard.clear()
+  self.mechanics.clear()
 }
 
 /// Render `frames` stereo audio samples into `self.out_l[0..frames]` and `self.out_r[0..frames]`.
@@ -1199,6 +1400,9 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
   let out_r = self.out_r
   let rev_l = self.rev_l
   let rev_r = self.rev_r
+  let piano_l = self.piano_l
+  let piano_r = self.piano_r
+  let held_pc = self.held_pc_buf
 
   let mut f = 0
   while f < frames {
@@ -1206,38 +1410,74 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
     out_r[f] = 0.0
     rev_l[f] = 0.0
     rev_r[f] = 0.0
+    piano_l[f] = 0.0
+    piano_r[f] = 0.0
     f += 1
   }
 
+  let mut pc = 0
+  while pc < 12 {
+    held_pc[pc] = 0
+    pc += 1
+  }
+
   let mut active = 0
+  let mut has_piano_voice = false
+  let mut max_piano_pedal = 0.0
   let sine_tbl = self.sine_tbl
+
+  // Track deepest active sustain pedal across piano channels for sympathetic string resonance
+  let mut ci = 0
+  while ci < 16 {
+    let ch_s = self.channels[ci]
+    if ci != 9 && ch_s.bank != 128 && ch_s.program <= 7 && ch_s.sustain_val > max_piano_pedal {
+      max_piano_pedal = ch_s.sustain_val
+    }
+    ci += 1
+  }
 
   // 1. Render all active voices
   let mut vi = 0
   while vi < max_voices {
     let v = self.voices[vi]
     if v.active {
+      if v.is_piano {
+        has_piano_voice = true
+        if v.held || v.sustained {
+          held_pc[v.pitch % 12] = 1
+        }
+      }
       if v.source_kind == 2 {
-        // Dedicated Multi-Velocity Stereo Piano Voice (MUJP Int16 PCM)
+        // Dedicated Multi-Velocity Stereo Piano Voice (MUJP Int16 PCM + TruePianos-style Hybrid DSP)
         match self.piano {
           Some(pbank) => {
             let data = pbank.data
             let pcm_base = pbank.pcm_offset
             let is_stereo = pbank.channels == 2
             let s_end = v.sample_end
+            let s_end2 = v.sample_end2
+            let xfade_w = v.xfade_w
+            let has_xfade = xfade_w > 0.001 && s_end2 > 1
+            let w1 = 1.0 - xfade_w
             let step = v.step
             let atk_inc = v.atk_inc
             let rel_mul = v.rel_mul
-            let lpf_alpha = v.lpf_alpha
+            let lpf_target = v.lpf_target
+            let lpf_rel_alpha = v.lpf_rel_alpha
+            let lpf_env_mul = v.lpf_env_mul
+            let drive_mul = v.drive_mul
             let gl = v.gain_l
             let gr = v.gain_r
             let rsend = v.rev_send
 
             let mut pos = v.pos
+            let mut pos2 = v.pos2
             let mut stage = v.env_stage
             let mut env = v.env
+            let mut lpf_alpha = v.lpf_alpha
             let mut lpf_zl = v.lpf_z
             let mut lpf_zr = v.lpf_zr
+            let mut drive_env = v.drive_env
             let mut alive = true
 
             f = 0
@@ -1263,6 +1503,11 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
               }
               let frac = pos - idx.to_double()
 
+              // Time-varying hammer brightness & felt damper darkening
+              let cur_target = if stage == 5 { lpf_rel_alpha } else { lpf_target }
+              let cur_mul = if stage == 5 { 0.996 } else { lpf_env_mul }
+              lpf_alpha = cur_target + (lpf_alpha - cur_target) * cur_mul
+
               let mut sig_l = 0.0
               let mut sig_r = 0.0
               if is_stereo {
@@ -1278,8 +1523,44 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
                 let l1 = (if raw_l1 >= 32768 { raw_l1 - 65536 } else { raw_l1 }).to_double() * i16_scale
                 let r1 = (if raw_r1 >= 32768 { raw_r1 - 65536 } else { raw_r1 }).to_double() * i16_scale
 
-                let raw_l = l0 + frac * (l1 - l0)
-                let raw_r = r0 + frac * (r1 - r0)
+                let mut raw_l = l0 + frac * (l1 - l0)
+                let mut raw_r = r0 + frac * (r1 - r0)
+
+                if has_xfade {
+                  let idx2 = pos2.floor().to_int()
+                  if idx2 < s_end2 - 1 {
+                    let frac2 = pos2 - idx2.to_double()
+                    let b20 = pcm_base + idx2 * 4
+                    let rl20 = data[b20].to_int() | (data[b20 + 1].to_int() << 8)
+                    let rr20 = data[b20 + 2].to_int() | (data[b20 + 3].to_int() << 8)
+                    let l20 = (if rl20 >= 32768 { rl20 - 65536 } else { rl20 }).to_double() * i16_scale
+                    let r20 = (if rr20 >= 32768 { rr20 - 65536 } else { rr20 }).to_double() * i16_scale
+
+                    let b21 = b20 + 4
+                    let rl21 = data[b21].to_int() | (data[b21 + 1].to_int() << 8)
+                    let rr21 = data[b21 + 2].to_int() | (data[b21 + 3].to_int() << 8)
+                    let l21 = (if rl21 >= 32768 { rl21 - 65536 } else { rl21 }).to_double() * i16_scale
+                    let r21 = (if rr21 >= 32768 { rr21 - 65536 } else { rr21 }).to_double() * i16_scale
+
+                    let sec_l = l20 + frac2 * (l21 - l20)
+                    let sec_r = r20 + frac2 * (r21 - r20)
+                    raw_l = raw_l * w1 + sec_l * xfade_w
+                    raw_r = raw_r * w1 + sec_r * xfade_w
+                  } else {
+                    raw_l = raw_l * w1
+                    raw_r = raw_r * w1
+                  }
+                }
+
+                // Subtle ff hammer felt compression & string-tension harmonic warmth
+                if drive_env > 0.001 {
+                  let dl = raw_l * (1.0 + drive_env * 0.45)
+                  let dr = raw_r * (1.0 + drive_env * 0.45)
+                  raw_l = dl / (1.0 + drive_env * dl.abs())
+                  raw_r = dr / (1.0 + drive_env * dr.abs())
+                  drive_env = drive_env * drive_mul
+                }
+
                 lpf_zl = lpf_zl + lpf_alpha * (raw_l - lpf_zl)
                 lpf_zr = lpf_zr + lpf_alpha * (raw_r - lpf_zr)
                 sig_l = lpf_zl * env
@@ -1291,7 +1572,31 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
                 let bo1 = bo0 + 2
                 let raw1 = data[bo1].to_int() | (data[bo1 + 1].to_int() << 8)
                 let s1 = (if raw1 >= 32768 { raw1 - 65536 } else { raw1 }).to_double() * i16_scale
-                let raw_s = s0 + frac * (s1 - s0)
+                let mut raw_s = s0 + frac * (s1 - s0)
+
+                if has_xfade {
+                  let idx2 = pos2.floor().to_int()
+                  if idx2 < s_end2 - 1 {
+                    let frac2 = pos2 - idx2.to_double()
+                    let b20 = pcm_base + idx2 * 2
+                    let r20 = data[b20].to_int() | (data[b20 + 1].to_int() << 8)
+                    let s20 = (if r20 >= 32768 { r20 - 65536 } else { r20 }).to_double() * i16_scale
+                    let b21 = b20 + 2
+                    let r21 = data[b21].to_int() | (data[b21 + 1].to_int() << 8)
+                    let s21 = (if r21 >= 32768 { r21 - 65536 } else { r21 }).to_double() * i16_scale
+                    let sec_s = s20 + frac2 * (s21 - s20)
+                    raw_s = raw_s * w1 + sec_s * xfade_w
+                  } else {
+                    raw_s = raw_s * w1
+                  }
+                }
+
+                if drive_env > 0.001 {
+                  let ds = raw_s * (1.0 + drive_env * 0.45)
+                  raw_s = ds / (1.0 + drive_env * ds.abs())
+                  drive_env = drive_env * drive_mul
+                }
+
                 lpf_zl = lpf_zl + lpf_alpha * (raw_s - lpf_zl)
                 sig_l = lpf_zl * env
                 sig_r = sig_l
@@ -1299,20 +1604,26 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
 
               let sl = sig_l * gl
               let sr_s = sig_r * gr
-              out_l[f] = out_l[f] + sl
-              out_r[f] = out_r[f] + sr_s
+              piano_l[f] = piano_l[f] + sl
+              piano_r[f] = piano_r[f] + sr_s
               rev_l[f] = rev_l[f] + sl * rsend
               rev_r[f] = rev_r[f] + sr_s * rsend
 
               pos = pos + step
+              if has_xfade {
+                pos2 = pos2 + step
+              }
               f += 1
             }
 
             v.pos = pos
+            v.pos2 = pos2
             v.env_stage = stage
             v.env = env
+            v.lpf_alpha = lpf_alpha
             v.lpf_z = lpf_zl
             v.lpf_zr = lpf_zr
+            v.drive_env = drive_env
             if !alive {
               v.active = false
               v.env_stage = 0
@@ -1413,8 +1724,13 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
               let sig = lpf_z * env
               let sl = sig * gl
               let sr_s = sig * gr
-              out_l[f] = out_l[f] + sl
-              out_r[f] = out_r[f] + sr_s
+              if v.is_piano {
+                piano_l[f] = piano_l[f] + sl
+                piano_r[f] = piano_r[f] + sr_s
+              } else {
+                out_l[f] = out_l[f] + sl
+                out_r[f] = out_r[f] + sr_s
+              }
               rev_l[f] = rev_l[f] + sl * rsend
               rev_r[f] = rev_r[f] + sr_s * rsend
 
@@ -1516,8 +1832,13 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
           let sig = lpf_z * env
           let sl = sig * gl
           let sr_s = sig * gr
-          out_l[f] = out_l[f] + sl
-          out_r[f] = out_r[f] + sr_s
+          if v.is_piano {
+            piano_l[f] = piano_l[f] + sl
+            piano_r[f] = piano_r[f] + sr_s
+          } else {
+            out_l[f] = out_l[f] + sl
+            out_r[f] = out_r[f] + sr_s
+          }
           rev_l[f] = rev_l[f] + sl * rsend
           rev_r[f] = rev_r[f] + sr_s * rsend
 
@@ -1560,7 +1881,44 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
     vi += 1
   }
 
-  // 2. Render dedicated metronome click voice
+  // 2. Hybrid Piano Physical Modeling Bus (Mechanics + Sympathetic Strings + Spruce Soundboard)
+  let run_piano_bus = has_piano_voice ||
+    self.sympathetic.tail_samples > 0 ||
+    self.mechanics.is_active()
+  if run_piano_bus {
+    // 2a. Subtle wooden hammer felt thump & key-off damper brush
+    self.mechanics.process_block(piano_l, piano_r, frames)
+
+    // 2b. Sympathetic string resonance across 24 tuned modal strings (C3..B4)
+    self.sympathetic.set_held_pitch_classes(held_pc)
+    self.sympathetic.process_block(
+      piano_l,
+      piano_r,
+      piano_l,
+      piano_r,
+      frames,
+      max_piano_pedal,
+      has_piano_voice,
+    )
+
+    // 2c. Spruce soundboard modal body resonance
+    self.soundboard.process_block(piano_l, piano_r, frames)
+
+    // 2d. Fold modeled piano bus into main stereo output (and feed sympathetic tail softly into hall reverb)
+    let symp_rev = if has_piano_voice { 0.06 } else { 0.16 }
+    f = 0
+    while f < frames {
+      let pl = piano_l[f]
+      let pr = piano_r[f]
+      out_l[f] = out_l[f] + pl
+      out_r[f] = out_r[f] + pr
+      rev_l[f] = rev_l[f] + pl * symp_rev
+      rev_r[f] = rev_r[f] + pr * symp_rev
+      f += 1
+    }
+  }
+
+  // 3. Render dedicated metronome click voice
   if self.click_active {
     let tbl_step = sine_tbl_size.to_double() * self.inv_sr
     let mut ph = self.click_phase
