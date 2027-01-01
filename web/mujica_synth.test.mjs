@@ -25,6 +25,10 @@ test("parseAudioWire decodes ON/OFF/CC/SUSTAIN/PROG/VOL/MASTER/CLICK/PANIC and i
   assert.deepEqual(parseAudioWire("__MUJICA_AUDIO__:PROG:3:0:48"), { type: "PROG", channel: 3, bank: 0, program: 48 });
   assert.deepEqual(parseAudioWire("__MUJICA_AUDIO__:VOL:1:80"), { type: "VOL", channel: 1, pct: 80 });
   assert.deepEqual(parseAudioWire("__MUJICA_AUDIO__:MASTER:95"), { type: "MASTER", pct: 95 });
+  assert.deepEqual(parseAudioWire("__MUJICA_AUDIO__:PIANO:1:86"), { type: "PIANO", id: 1, val: 86 });
+  assert.deepEqual(parseAudioWire("__MUJICA_AUDIO__:PIANO:0:1"), { type: "PIANO", id: 0, val: 1 });
+  assert.equal(parseAudioWire("__MUJICA_AUDIO__:PIANO:bad:86"), null);
+  assert.equal(parseAudioWire("__MUJICA_AUDIO__:PIANO:1"), null);
   assert.deepEqual(parseAudioWire("__MUJICA_AUDIO__:CLICK:1"), { type: "CLICK", accent: true });
   assert.deepEqual(parseAudioWire("__MUJICA_AUDIO__:PANIC"), { type: "PANIC" });
   assert.deepEqual(parseAudioWire("__MUJICA_AUDIO__:alloff"), { type: "PANIC" });
@@ -38,11 +42,14 @@ test("MujicaPianoSynth.handleLog routes wire events", () => {
   synth.noteOff = (p, ch) => seen.push(["OFF", ch, p]);
   synth.controlChange = (ch, cc, val) => seen.push(["CC", ch, cc, val]);
   synth.setProgram = (ch, b, p) => seen.push(["PROG", ch, b, p]);
+  synth.setPianoParam = (id, val) => seen.push(["PIANO", id, val]);
   synth.panic = () => seen.push(["PANIC"]);
 
   assert.equal(synth.handleLog("__MUJICA_AUDIO__:ON:64:110"), true);
   assert.equal(synth.handleLog("__MUJICA_AUDIO__:SUSTAIN:1"), true);
   assert.equal(synth.handleLog("__MUJICA_AUDIO__:PROG:1:0:48"), true);
+  assert.equal(synth.handleLog("__MUJICA_AUDIO__:PIANO:0:1"), true);
+  assert.equal(synth.handleLog("__MUJICA_AUDIO__:PIANO:1:86"), true);
   assert.equal(synth.handleLog("__MUJICA_AUDIO__:OFF:64"), true);
   assert.equal(synth.handleLog("__MUJICA_AUDIO__:PANIC"), true);
   assert.equal(synth.handleLog("regular log"), false);
@@ -51,6 +58,8 @@ test("MujicaPianoSynth.handleLog routes wire events", () => {
     ["ON", 0, 64, 110],
     ["CC", 0, 64, 127],
     ["PROG", 1, 0, 48],
+    ["PIANO", 0, 1],
+    ["PIANO", 1, 86],
     ["OFF", 0, 64],
     ["PANIC"],
   ]);

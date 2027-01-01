@@ -15,16 +15,16 @@ fn pm_clamp(v : Double, lo : Double, hi : Double) -> Double {
 
 /// Standard Audio EQ Cookbook peaking EQ biquad filter (zero allocations during process).
 pub struct StereoBiquad {
-  b0_l : Double
-  b1_l : Double
-  b2_l : Double
-  a1_l : Double
-  a2_l : Double
-  b0_r : Double
-  b1_r : Double
-  b2_r : Double
-  a1_r : Double
-  a2_r : Double
+  mut b0_l : Double
+  mut b1_l : Double
+  mut b2_l : Double
+  mut a1_l : Double
+  mut a2_l : Double
+  mut b0_r : Double
+  mut b1_r : Double
+  mut b2_r : Double
+  mut a1_r : Double
+  mut a2_r : Double
   mut x1_l : Double
   mut x2_l : Double
   mut y1_l : Double
@@ -70,6 +70,29 @@ pub fn new_stereo_peaking(
   }
 }
 
+/// Update biquad coefficients in-place without clearing delay state (click-free real-time tone control).
+pub fn StereoBiquad::set_peaking(
+  self : StereoBiquad,
+  sr : Double,
+  freq_l : Double,
+  freq_r : Double,
+  q : Double,
+  gain_db : Double,
+) -> Unit {
+  let (b0_l, b1_l, b2_l, a1_l, a2_l) = peaking_coeffs(sr, freq_l, q, gain_db)
+  let (b0_r, b1_r, b2_r, a1_r, a2_r) = peaking_coeffs(sr, freq_r, q, gain_db)
+  self.b0_l = b0_l
+  self.b1_l = b1_l
+  self.b2_l = b2_l
+  self.a1_l = a1_l
+  self.a2_l = a2_l
+  self.b0_r = b0_r
+  self.b1_r = b1_r
+  self.b2_r = b2_r
+  self.a1_r = a1_r
+  self.a2_r = a2_r
+}
+
 pub fn StereoBiquad::clear(self : StereoBiquad) -> Unit {
   self.x1_l = 0.0
   self.x2_l = 0.0
@@ -81,14 +104,14 @@ pub fn StereoBiquad::clear(self : StereoBiquad) -> Unit {
   self.y2_r = 0.0
 }
 
-/// 5-band Yamaha CFX-inspired spruce soundboard modal resonator + stereo piano-lid early
-/// reflections + M/S sub-bass centering (warm, intimate, non-harsh "Pure" concert grand voicing).
+/// 5-band open concert-grand spruce soundboard modal resonator + open-lid early
+/// reflections + M/S sub-bass centering (clear, luminous, balanced concert grand voicing).
 pub struct SoundboardBody {
-  modal_low : StereoBiquad    // ~96/102 Hz deep 9-ft CFX rim & cavity fullness
-  modal_warm : StereoBiquad   // ~245/260 Hz warm spruce soundboard core
-  modal_sing : StereoBiquad   // ~580/615 Hz singing mid-wood resonance
-  modal_tame : StereoBiquad   // ~2350/2520 Hz velvet dip removing metallic digital glare
-  modal_air : StereoBiquad    // ~6400/6800 Hz delicate close-mic silk air
+  modal_low : StereoBiquad    // ~96/102 Hz tight concert-grand rim & bass clarity
+  modal_warm : StereoBiquad   // ~245/260 Hz natural spruce body support (unmuddied)
+  modal_sing : StereoBiquad   // ~1100/1160 Hz articulate singing upper-mid projection
+  modal_tame : StereoBiquad   // ~3200/3400 Hz pearly presence & attack definition
+  modal_air : StereoBiquad    // ~7800/8400 Hz open concert-lid air & harmonic shimmer
   lid_buf_l : Array[Double]
   lid_buf_r : Array[Double]
   lid_len_l : Int
@@ -97,7 +120,8 @@ pub struct SoundboardBody {
   mut lid_idx_r : Int
   mut lid_lp_l : Double
   mut lid_lp_r : Double
-  lid_lp_alpha : Double
+  mut lid_lp_alpha : Double
+  mut lid_mix : Double
   mut side_hp_z : Double
   side_hp_alpha : Double
 }
@@ -113,12 +137,12 @@ pub fn SoundboardBody::new(sr : Double) -> SoundboardBody {
   while i < lid_len_l { lid_buf_l.push(0.0); i += 1 }
   i = 0
   while i < lid_len_r { lid_buf_r.push(0.0); i += 1 }
-  SoundboardBody::{
-    modal_low: new_stereo_peaking(sr, 96.0, 102.0, 0.95, 3.1),
-    modal_warm: new_stereo_peaking(sr, 245.0, 260.0, 1.25, 2.3),
-    modal_sing: new_stereo_peaking(sr, 580.0, 615.0, 1.45, 1.2),
-    modal_tame: new_stereo_peaking(sr, 2350.0, 2520.0, 1.10, -2.2),
-    modal_air: new_stereo_peaking(sr, 6400.0, 6800.0, 0.85, 1.1),
+  let body = SoundboardBody::{
+    modal_low: new_stereo_peaking(sr, 96.0, 102.0, 0.95, 1.2),
+    modal_warm: new_stereo_peaking(sr, 245.0, 260.0, 1.20, 0.4),
+    modal_sing: new_stereo_peaking(sr, 1100.0, 1160.0, 1.15, 1.0),
+    modal_tame: new_stereo_peaking(sr, 3200.0, 3400.0, 1.00, 0.6),
+    modal_air: new_stereo_peaking(sr, 7800.0, 8400.0, 0.75, 2.4),
     lid_buf_l,
     lid_buf_r,
     lid_len_l,
@@ -127,10 +151,40 @@ pub fn SoundboardBody::new(sr : Double) -> SoundboardBody {
     lid_idx_r: 0,
     lid_lp_l: 0.0,
     lid_lp_r: 0.0,
-    lid_lp_alpha: pm_clamp(1.0 - (-pm_two_pi * 4200.0 / sr).exp(), 0.05, 0.95),
+    lid_lp_alpha: pm_clamp(1.0 - (-pm_two_pi * 7200.0 / sr).exp(), 0.05, 0.95),
+    lid_mix: 1.0,
     side_hp_z: 0.0,
     side_hp_alpha: pm_clamp(1.0 - (-pm_two_pi * 165.0 / sr).exp(), 0.002, 0.20),
   }
+  body.update_voicing(sr, 0.62, 0.80)
+  body
+}
+
+/// Real-time concert-grand voicing update (`color` in 0..1: warm Pure -> open Concert -> Bright;
+/// `lid` in 0..1: closed -> half-stick -> full open concert lid). Zero allocations, click-free.
+pub fn SoundboardBody::update_voicing(
+  self : SoundboardBody,
+  sr : Double,
+  color : Double,
+  lid : Double,
+) -> Unit {
+  let c = pm_clamp(color, 0.0, 1.0)
+  let l = pm_clamp(lid, 0.0, 1.0)
+  // Smooth continuous voicing curve anchored at c=0.62 (Concert Grand)
+  let g_low = 2.8 - c * 2.6
+  let g_warm = 2.0 - c * 2.6
+  let g_sing = -0.2 + c * 2.1
+  let g_tame = -2.4 + c * 4.4
+  let g_air = 0.2 + c * 3.1 + (l - 0.5) * 1.1
+  self.modal_low.set_peaking(sr, 96.0, 102.0, 0.95, g_low)
+  self.modal_warm.set_peaking(sr, 245.0, 260.0, 1.20, g_warm)
+  self.modal_sing.set_peaking(sr, 1100.0, 1160.0, 1.15, g_sing)
+  self.modal_tame.set_peaking(sr, 3200.0, 3400.0, 1.00, g_tame)
+  self.modal_air.set_peaking(sr, 7800.0, 8400.0, 0.75, g_air)
+
+  let lid_hz = 2200.0 + l * 8200.0
+  self.lid_lp_alpha = pm_clamp(1.0 - (-pm_two_pi * lid_hz / sr).exp(), 0.04, 0.96)
+  self.lid_mix = 0.45 + l * 0.75
 }
 
 pub fn SoundboardBody::clear(self : SoundboardBody) -> Unit {
@@ -220,8 +274,9 @@ pub fn SoundboardBody::process_block(
     ir += 1
     if ir >= lr { ir = 0 }
 
-    let wl = xl + lp_l * 0.08 + lp_r * 0.11
-    let wr = xr + lp_r * 0.08 + lp_l * 0.11
+    let lm = self.lid_mix
+    let wl = xl + (lp_l * 0.08 + lp_r * 0.11) * lm
+    let wr = xr + (lp_r * 0.08 + lp_l * 0.11) * lm
 
     // M/S low-end tightening (< 165 Hz mono-centered for rock-solid CFX bass warmth)
     let mid = (wl + wr) * 0.5
@@ -254,6 +309,7 @@ pub struct SympatheticResonator {
   mut hp_x1 : Double         // Input DC-blocking / sub-bass high-pass state
   mut hp_y1 : Double
   mut tail_samples : Int
+  pub mut gain_scale : Double
 }
 
 pub fn SympatheticResonator::new(sr : Double) -> SympatheticResonator {
@@ -300,6 +356,7 @@ pub fn SympatheticResonator::new(sr : Double) -> SympatheticResonator {
     hp_x1: 0.0,
     hp_y1: 0.0,
     tail_samples: 0,
+    gain_scale: 1.0,
   }
 }
 
@@ -390,7 +447,7 @@ pub fn SympatheticResonator::process_block(
     if self.held_pc[pc_i] > 0 { any_held = true }
     pc_i += 1
   }
-  let symp_gain = 0.022 * (0.28 * (if any_held { 1.0 } else { 0.0 }) + 0.85 * ped)
+  let symp_gain = 0.022 * self.gain_scale * (0.28 * (if any_held { 1.0 } else { 0.0 }) + 0.85 * ped)
   if symp_gain < 0.0005 && !has_piano_input {
     self.clear()
     return
@@ -481,6 +538,7 @@ pub struct PianoMechanics {
   mut ped_air_gain : Double
   mut ped_pan_l : Double
   mut ped_pan_r : Double
+  pub mut gain_scale : Double
 }
 
 pub fn PianoMechanics::new(sr : Double) -> PianoMechanics {
@@ -516,6 +574,7 @@ pub fn PianoMechanics::new(sr : Double) -> PianoMechanics {
     ped_air_gain: 0.0,
     ped_pan_l: 0.707,
     ped_pan_r: 0.707,
+    gain_scale: 1.0,
   }
 }
 
@@ -648,20 +707,27 @@ pub fn PianoMechanics::process_block(
   if self.ham_env < 0.0005 && self.off_env < 0.0005 && self.ped_env < 0.0005 {
     return
   }
+  let gs = self.gain_scale
+  if gs <= 0.0005 {
+    self.ham_env = 0.0
+    self.off_env = 0.0
+    self.ped_env = 0.0
+    return
+  }
   let mut rng = self.rng
   let mut ham_env = self.ham_env
   let ham_mul = self.ham_mul
   let mut ham_lp = self.ham_lp
   let ham_alpha = self.ham_alpha
-  let hgl = self.ham_gain_l
-  let hgr = self.ham_gain_r
+  let hgl = self.ham_gain_l * gs
+  let hgr = self.ham_gain_r * gs
 
   let mut off_env = self.off_env
   let off_mul = self.off_mul
   let mut off_lp = self.off_lp
   let mut off_hp = self.off_hp
-  let ogl = self.off_gain_l
-  let ogr = self.off_gain_r
+  let ogl = self.off_gain_l * gs
+  let ogr = self.off_gain_r * gs
 
   let mut ped_env = self.ped_env
   let mut ped_atk = self.ped_atk
@@ -674,8 +740,8 @@ pub fn PianoMechanics::process_block(
   let mut ped_air_hp = self.ped_air_hp
   let ped_air_lp_alpha = self.ped_air_lp_alpha
   let ped_air_hp_alpha = self.ped_air_hp_alpha
-  let pbg = self.ped_body_gain
-  let pag = self.ped_air_gain
+  let pbg = self.ped_body_gain * gs
+  let pag = self.ped_air_gain * gs
   let ppl = self.ped_pan_l
   let ppr = self.ped_pan_r
 

@@ -459,6 +459,48 @@ test "parse_piano_bank and RealtimeSynth multi-velocity stereo piano dual-bank r
   debug_assert(act_fb == 1 && synth.peak_level() > 0.02, "fallback to SF2 works seamlessly")
 }
 
+test "Piano Studio real-time parameters, voicing presets, GM 0..3 routing, and wire format" {
+  // Wire protocol formatting
+  match format_audio_wire(Cmd::PianoParam(1, 86)) {
+    Some(w) => debug_assert(w == "__MUJICA_AUDIO__:PIANO:1:86", "PianoParam wire format")
+    None => debug_assert(false, "PianoParam must emit wire token")
+  }
+
+  let synth = RealtimeSynth::new(48000.0)
+  let mujp = build_mini_piano_bank()
+  debug_assert(synth.load_piano_bank(mujp) == 2, "piano bank loaded")
+
+  // Default Concert Grand preset (0)
+  debug_assert(synth.get_piano_param(0) == 0, "default preset is Concert Grand")
+  debug_assert(synth.get_piano_param(1) == 62, "default color is 62")
+
+  // Switch to Bright Grand (1) and Warm Pure (2) presets
+  synth.set_piano_param(0, 1)
+  debug_assert(synth.get_piano_param(0) == 1 && synth.get_piano_param(1) == 86, "Bright preset applied")
+  synth.set_piano_param(0, 2)
+  debug_assert(synth.get_piano_param(0) == 2 && synth.get_piano_param(1) == 18, "Warm Pure preset applied")
+
+  // Individual parameter clamping and out-of-range resilience
+  synth.set_piano_param(1, 150)
+  debug_assert(synth.get_piano_param(1) == 100, "color clamped to 100")
+  synth.set_piano_param(3, -10)
+  debug_assert(synth.get_piano_param(3) == 0, "reverb clamped to 0")
+  synth.set_piano_param(6, 0)
+  debug_assert(synth.get_piano_param(6) == 0, "mechanics set to 0")
+
+  // GM Program 0 (Acoustic Grand), 1 (Bright Acoustic), 2 (Electric Grand), 3 (Honky-Tonk) all route cleanly
+  let mut prog = 0
+  while prog <= 3 {
+    synth.all_notes_off()
+    synth.program_change(0, 0, prog)
+    synth.note_on(0, 64, 100)
+    let act = synth.render(128)
+    debug_assert(act == 1, "GM piano program routes to stereo piano bank")
+    debug_assert(synth.peak_level() > 0.02, "GM piano program produces audible signal")
+    prog += 1
+  }
+}
+
 test "piano_find_zone_pair crossfades smoothly at velocity layer boundaries" {
   let mujp = build_mini_piano_bank()
   match parse_piano_bank(mujp) {
