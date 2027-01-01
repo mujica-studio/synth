@@ -51,13 +51,15 @@ fn new_channel_state(ch : Int) -> ChannelState {
 
 struct Voice {
   mut active : Bool
-  mut is_sf2 : Bool
+  // 0 = GM wavetable fallback, 1 = SF2 mono sampler, 2 = dedicated multi-velocity stereo piano
+  mut source_kind : Int
   mut channel : Int
   mut pitch : Int
   mut age : Int
   mut held : Bool
   mut sustained : Bool
-  // SF2 sampler state
+  mut undamped : Bool
+  // Sampler state (SF2 mono or MUJP stereo piano)
   mut pos : Double
   mut step : Double
   mut sample_end : Int
@@ -87,8 +89,9 @@ struct Voice {
   mut dec_mul : Double
   mut sus_level : Double
   mut rel_mul : Double
-  // Per-voice 1-pole low-pass filter
+  // Per-voice 1-pole low-pass filter (stereo L/R)
   mut lpf_z : Double
+  mut lpf_zr : Double
   mut lpf_alpha : Double
   // Mixing
   mut base_gain : Double
@@ -102,12 +105,13 @@ struct Voice {
 fn empty_voice() -> Voice {
   Voice::{
     active: false,
-    is_sf2: false,
+    source_kind: 0,
     channel: 0,
     pitch: 60,
     age: 0,
     held: false,
     sustained: false,
+    undamped: false,
     pos: 0.0,
     step: 1.0,
     sample_end: 0,
@@ -136,6 +140,7 @@ fn empty_voice() -> Voice {
     sus_level: 0.5,
     rel_mul: 0.999,
     lpf_z: 0.0,
+    lpf_zr: 0.0,
     lpf_alpha: 1.0,
     base_gain: 0.0,
     zone_pan: 0.0,
@@ -306,6 +311,7 @@ pub struct RealtimeSynth {
   rev_l : Array[Double]
   rev_r : Array[Double]
   mut sf2 : Option[Sf2Bank]
+  mut piano : Option[PianoBank]
   mut master_gain : Double
   mut age_counter : Int
   mut rng_state : Int
@@ -374,6 +380,7 @@ pub fn RealtimeSynth::new(sample_rate : Double) -> RealtimeSynth {
     rev_l,
     rev_r,
     sf2: None,
+    piano: None,
     master_gain: 0.90,
     age_counter: 0,
     rng_state: 0x13579BDF,
@@ -415,6 +422,59 @@ pub fn RealtimeSynth::load_sf2(self : RealtimeSynth, data : Bytes) -> Int {
 pub fn RealtimeSynth::sf2_preset_count(self : RealtimeSynth) -> Int {
   match self.sf2 {
     Some(bank) => bank.presets.length()
+    None => 0
+  }
+}
+
+/// Load a dedicated multi-velocity stereo piano PCM bank (`MUJP`).
+/// Stops any active voices referencing an older piano bank without interrupting other instruments.
+/// Returns the number of loaded zones (0 on invalid input).
+pub fn RealtimeSynth::load_piano_bank(self : RealtimeSynth, data : Bytes) -> Int {
+  match parse_piano_bank(data) {
+    Some(bank) => {
+      // Stop any active voices referencing an older piano bank before swapping buffers
+      let mut i = 0
+      while i < max_voices {
+        let v = self.voices[i]
+        if v.active && v.source_kind == 2 {
+          v.active = false
+          v.held = false
+          v.sustained = false
+          v.undamped = false
+          v.env_stage = 0
+          v.env = 0.0
+        }
+        i += 1
+      }
+      let count = bank.zones.length()
+      self.piano = Some(bank)
+      count
+    }
+    None => 0
+  }
+}
+
+/// Unload the dedicated piano bank, falling back seamlessly to SF2 / GM synthesis.
+pub fn RealtimeSynth::clear_piano_bank(self : RealtimeSynth) -> Unit {
+  let mut i = 0
+  while i < max_voices {
+    let v = self.voices[i]
+    if v.active && v.source_kind == 2 {
+      v.active = false
+      v.held = false
+      v.sustained = false
+      v.undamped = false
+      v.env_stage = 0
+      v.env = 0.0
+    }
+    i += 1
+  }
+  self.piano = None
+}
+
+pub fn RealtimeSynth::piano_zone_count(self : RealtimeSynth) -> Int {
+  match self.piano {
+    Some(bank) => bank.zones.length()
     None => 0
   }
 }
@@ -552,12 +612,13 @@ fn RealtimeSynth::trigger_sf2_zone(
     z.loop_end <= z.sample_end
 
   v.active = true
-  v.is_sf2 = true
+  v.source_kind = 1
   v.channel = ch
   v.pitch = pitch
   v.age = self.age_counter
   v.held = true
   v.sustained = false
+  v.undamped = false
   v.pos = z.sample_start.to_double()
   v.step = rt_clamp(rate, 0.05, 16.0)
   v.sample_end = z.sample_end
@@ -574,6 +635,7 @@ fn RealtimeSynth::trigger_sf2_zone(
   v.rel_mul = rel_mul
 
   v.lpf_z = 0.0
+  v.lpf_zr = 0.0
   v.lpf_alpha = lpf_alpha
   v.base_gain = base_gain
   // Combine SF2 zone pan with gentle acoustic stereo spread if zone pan is centered
@@ -583,6 +645,97 @@ fn RealtimeSynth::trigger_sf2_zone(
     rt_clamp(((pitch - 60).to_double() / 44.0) * 0.35, -0.35, 0.35)
   }
   v.zone_rev = z.reverb_send
+  self.update_voice_mix(v)
+}
+
+fn RealtimeSynth::trigger_piano_zone(
+  self : RealtimeSynth,
+  bank : PianoBank,
+  z : PianoZone,
+  ch : Int,
+  pitch : Int,
+  vel : Int,
+) -> Unit {
+  if z.frame_count < 2 {
+    return
+  }
+
+  let slot = self.alloc_voice_slot()
+  let v = self.voices[slot]
+  self.age_counter += 1
+
+  let semitones = (pitch - z.root_pitch).to_double()
+  let rate = (bank.sample_rate.to_double() * self.inv_sr) * (2.0).pow(semitones / 12.0)
+
+  // Smooth intra-layer velocity dynamics so transitions across sampled velocity layers
+  // (pp -> mp -> mf -> ff) feel continuous without harsh jumps.
+  let vel_norm = rt_clamp(vel.to_double() / 127.0, 0.04, 1.0)
+  let layer_span = rt_max((z.vel_hi - z.vel_lo).to_double(), 1.0)
+  let layer_pos = rt_clamp((vel - z.vel_lo).to_double() / layer_span, 0.0, 1.0)
+  let gain_trim = (10.0).pow(z.gain_cb.to_double() / 200.0)
+  // Real multi-velocity recordings already carry natural loudness differences; apply
+  // a musical velocity curve + gentle intra-layer interpolation (0.76..1.10).
+  let vel_curve = (0.28 + 0.72 * vel_norm.pow(1.15)) * (0.80 + 0.28 * layer_pos)
+  let base_gain = vel_curve * gain_trim * 1.05
+
+  // Crisp 1.8 ms de-click attack; natural sample decay plays through to sample end
+  let atk_samples = rt_max(0.0018 * self.sample_rate, 1.0)
+  // Pitch-graded damper release: bass strings damp slower (~380 ms), treble faster (~170 ms)
+  let rel_ms = if z.release_ms > 0 {
+    z.release_ms.to_double()
+  } else {
+    rt_clamp(380.0 - (pitch - 21).to_double() * 2.5, 165.0, 420.0)
+  }
+  let rel_samples = rt_max((rel_ms * 0.001) * self.sample_rate, 64.0)
+  let rel_mul = (-6.907755278982137 / rel_samples).exp()
+
+  // Gentle velocity-tracking brightness tilt: keep sampled overtones intact,
+  // warm up very soft pp touches and subtly brighten Program 1 (Bright Acoustic Piano).
+  let is_bright = self.channels[ch].program == 1
+  let fc = if is_bright {
+    rt_clamp(6200.0 + vel_norm * 13500.0, 5000.0, 19500.0)
+  } else {
+    rt_clamp(4400.0 + vel_norm * 14500.0, 3800.0, 19000.0)
+  }
+  let lpf_alpha = if fc >= 18000.0 {
+    1.0
+  } else {
+    rt_clamp(1.0 - (-rt_two_pi * fc * self.inv_sr).exp(), 0.005, 1.0)
+  }
+
+  // Top register of a concert grand (MIDI >= 90, F#6+) has no dampers — notes ring naturally
+  let undamped = z.undamped || pitch >= 90
+
+  v.active = true
+  v.source_kind = 2
+  v.channel = ch
+  v.pitch = pitch
+  v.age = self.age_counter
+  v.held = true
+  v.sustained = false
+  v.undamped = undamped
+  v.pos = z.start_frame.to_double()
+  v.step = rt_clamp(rate, 0.05, 16.0)
+  v.sample_end = z.start_frame + z.frame_count
+  v.loop_start = 0
+  v.loop_end = 0
+  v.loop_mode = 0
+
+  v.env_stage = 1
+  v.env = 0.0
+  v.atk_inc = 1.0 / atk_samples
+  v.hold_left = 0
+  v.dec_mul = 1.0
+  v.sus_level = 1.0
+  v.rel_mul = rel_mul
+
+  v.lpf_z = 0.0
+  v.lpf_zr = 0.0
+  v.lpf_alpha = lpf_alpha
+  v.base_gain = base_gain
+  // Preserve natural stereo microphone image; apply only subtle player-perspective spread
+  v.zone_pan = rt_clamp(((pitch - 60).to_double() / 48.0) * 0.14, -0.14, 0.14)
+  v.zone_rev = 0.08
   self.update_voice_mix(v)
 }
 
@@ -763,12 +916,13 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
   let rel_samples = rt_max(rel_s * self.sample_rate, 48.0)
 
   v.active = true
-  v.is_sf2 = false
+  v.source_kind = 0
   v.channel = ch
   v.pitch = pitch
   v.age = self.age_counter
   v.held = true
   v.sustained = false
+  v.undamped = false
 
   v.ph1 = 0.0
   v.ph2 = 0.0
@@ -794,6 +948,7 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
   v.rel_mul = (-6.907755278982137 / rel_samples).exp()
 
   v.lpf_z = 0.0
+  v.lpf_zr = 0.0
   v.lpf_alpha = rt_clamp(1.0 - (-rt_two_pi * lpf_hz * self.inv_sr).exp(), 0.005, 1.0)
   v.base_gain = 0.30 * vel_norm * vel_norm * pitch_scale
   v.zone_pan = if is_drum {
@@ -829,37 +984,53 @@ pub fn RealtimeSynth::note_on(self : RealtimeSynth, ch : Int, pitch : Int, veloc
     i += 1
   }
 
-  let mut triggered_sf2 = false
-  match self.sf2 {
-    Some(bank) => {
-      let c = self.channels[ch]
-      if c.preset_idx < 0 || c.preset_idx >= bank.presets.length() {
-        c.preset_idx = sf2_find_preset(bank, c.bank, c.program)
-      }
-      if c.preset_idx >= 0 && c.preset_idx < bank.presets.length() {
-        let preset = bank.presets[c.preset_idx]
-        let mut zi = 0
-        let mut matched = 0
-        while zi < preset.zones.length() && matched < 4 {
-          let z = preset.zones[zi]
-          if pitch >= z.key_lo && pitch <= z.key_hi && vel >= z.vel_lo && vel <= z.vel_hi {
-            self.trigger_sf2_zone(bank, z, ch, pitch, vel)
-            triggered_sf2 = true
-            matched += 1
-          }
-          zi += 1
+  let mut triggered_sample = false
+  let c = self.channels[ch]
+  let is_piano_prog = ch != 9 && c.bank != 128 && (c.program == 0 || c.program == 1)
+  if is_piano_prog {
+    match self.piano {
+      Some(pbank) => {
+        let z_idx = piano_find_zone(pbank, pitch, vel)
+        if z_idx >= 0 && z_idx < pbank.zones.length() {
+          self.trigger_piano_zone(pbank, pbank.zones[z_idx], ch, pitch, vel)
+          triggered_sample = true
         }
       }
+      None => ()
     }
-    None => ()
   }
 
-  if !triggered_sf2 {
+  if !triggered_sample {
+    match self.sf2 {
+      Some(bank) => {
+        if c.preset_idx < 0 || c.preset_idx >= bank.presets.length() {
+          c.preset_idx = sf2_find_preset(bank, c.bank, c.program)
+        }
+        if c.preset_idx >= 0 && c.preset_idx < bank.presets.length() {
+          let preset = bank.presets[c.preset_idx]
+          let mut zi = 0
+          let mut matched = 0
+          while zi < preset.zones.length() && matched < 4 {
+            let z = preset.zones[zi]
+            if pitch >= z.key_lo && pitch <= z.key_hi && vel >= z.vel_lo && vel <= z.vel_hi {
+              self.trigger_sf2_zone(bank, z, ch, pitch, vel)
+              triggered_sample = true
+              matched += 1
+            }
+            zi += 1
+          }
+        }
+      }
+      None => ()
+    }
+  }
+
+  if !triggered_sample {
     self.trigger_gm_fallback(ch, pitch, vel)
   }
 }
 
-/// Release a note on MIDI channel `ch` (respects CC 64 sustain pedal).
+/// Release a note on MIDI channel `ch` (respects CC 64 sustain pedal and undamped top piano strings).
 pub fn RealtimeSynth::note_off(self : RealtimeSynth, ch : Int, pitch : Int) -> Unit {
   if ch < 0 || ch >= 16 {
     return
@@ -870,7 +1041,10 @@ pub fn RealtimeSynth::note_off(self : RealtimeSynth, ch : Int, pitch : Int) -> U
     let v = self.voices[i]
     if v.active && v.channel == ch && v.pitch == pitch && v.held {
       v.held = false
-      if sus {
+      if v.undamped {
+        // High-register concert grand strings (MIDI >= 90) have no dampers; let them ring naturally
+        ()
+      } else if sus {
         v.sustained = true
       } else {
         v.env_stage = 5
@@ -1043,7 +1217,114 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
   while vi < max_voices {
     let v = self.voices[vi]
     if v.active {
-      if v.is_sf2 {
+      if v.source_kind == 2 {
+        // Dedicated Multi-Velocity Stereo Piano Voice (MUJP Int16 PCM)
+        match self.piano {
+          Some(pbank) => {
+            let data = pbank.data
+            let pcm_base = pbank.pcm_offset
+            let is_stereo = pbank.channels == 2
+            let s_end = v.sample_end
+            let step = v.step
+            let atk_inc = v.atk_inc
+            let rel_mul = v.rel_mul
+            let lpf_alpha = v.lpf_alpha
+            let gl = v.gain_l
+            let gr = v.gain_r
+            let rsend = v.rev_send
+
+            let mut pos = v.pos
+            let mut stage = v.env_stage
+            let mut env = v.env
+            let mut lpf_zl = v.lpf_z
+            let mut lpf_zr = v.lpf_zr
+            let mut alive = true
+
+            f = 0
+            while f < frames && alive {
+              if stage == 1 {
+                env = env + atk_inc
+                if env >= 1.0 {
+                  env = 1.0
+                  stage = 4
+                }
+              } else if stage == 5 {
+                env = env * rel_mul
+                if env < 0.0002 {
+                  alive = false
+                  break
+                }
+              }
+
+              let idx = pos.floor().to_int()
+              if idx >= s_end - 1 {
+                alive = false
+                break
+              }
+              let frac = pos - idx.to_double()
+
+              let mut sig_l = 0.0
+              let mut sig_r = 0.0
+              if is_stereo {
+                let bo0 = pcm_base + idx * 4
+                let raw_l0 = data[bo0].to_int() | (data[bo0 + 1].to_int() << 8)
+                let raw_r0 = data[bo0 + 2].to_int() | (data[bo0 + 3].to_int() << 8)
+                let l0 = (if raw_l0 >= 32768 { raw_l0 - 65536 } else { raw_l0 }).to_double() * i16_scale
+                let r0 = (if raw_r0 >= 32768 { raw_r0 - 65536 } else { raw_r0 }).to_double() * i16_scale
+
+                let bo1 = bo0 + 4
+                let raw_l1 = data[bo1].to_int() | (data[bo1 + 1].to_int() << 8)
+                let raw_r1 = data[bo1 + 2].to_int() | (data[bo1 + 3].to_int() << 8)
+                let l1 = (if raw_l1 >= 32768 { raw_l1 - 65536 } else { raw_l1 }).to_double() * i16_scale
+                let r1 = (if raw_r1 >= 32768 { raw_r1 - 65536 } else { raw_r1 }).to_double() * i16_scale
+
+                let raw_l = l0 + frac * (l1 - l0)
+                let raw_r = r0 + frac * (r1 - r0)
+                lpf_zl = lpf_zl + lpf_alpha * (raw_l - lpf_zl)
+                lpf_zr = lpf_zr + lpf_alpha * (raw_r - lpf_zr)
+                sig_l = lpf_zl * env
+                sig_r = lpf_zr * env
+              } else {
+                let bo0 = pcm_base + idx * 2
+                let raw0 = data[bo0].to_int() | (data[bo0 + 1].to_int() << 8)
+                let s0 = (if raw0 >= 32768 { raw0 - 65536 } else { raw0 }).to_double() * i16_scale
+                let bo1 = bo0 + 2
+                let raw1 = data[bo1].to_int() | (data[bo1 + 1].to_int() << 8)
+                let s1 = (if raw1 >= 32768 { raw1 - 65536 } else { raw1 }).to_double() * i16_scale
+                let raw_s = s0 + frac * (s1 - s0)
+                lpf_zl = lpf_zl + lpf_alpha * (raw_s - lpf_zl)
+                sig_l = lpf_zl * env
+                sig_r = sig_l
+              }
+
+              let sl = sig_l * gl
+              let sr_s = sig_r * gr
+              out_l[f] = out_l[f] + sl
+              out_r[f] = out_r[f] + sr_s
+              rev_l[f] = rev_l[f] + sl * rsend
+              rev_r[f] = rev_r[f] + sr_s * rsend
+
+              pos = pos + step
+              f += 1
+            }
+
+            v.pos = pos
+            v.env_stage = stage
+            v.env = env
+            v.lpf_z = lpf_zl
+            v.lpf_zr = lpf_zr
+            if !alive {
+              v.active = false
+              v.env_stage = 0
+            } else {
+              active += 1
+            }
+          }
+          None => {
+            v.active = false
+          }
+        }
+      } else if v.source_kind == 1 {
         match self.sf2 {
           Some(bank) => {
             let data = bank.data

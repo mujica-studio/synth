@@ -126,7 +126,226 @@ function quickValidateSf2(arrayBuffer) {
   return { bytes, presets };
 }
 
-// --- Pure-Pion WebAssembly 16-Channel GM + SoundFont2 Synthesizer ---
+// --- Multi-Velocity Stereo Piano Pack ("MPK1" transport -> "MUJP" in-WASM PCM) ---
+
+export const PIANO_PACK_CACHE_NAME = "mujica-soundpacks-v1";
+
+/**
+ * Parse a compressed `MPK1` multi-velocity piano pack container.
+ * Layout:
+ *   Header (20B): "MPK1", u16 version (=1), u16 zoneCount, u32 targetSampleRate, u32 flags, u32 metaJsonLen
+ *   Meta JSON (metaJsonLen bytes, UTF-8)
+ *   Zone Directory (zoneCount * 16B):
+ *     u8 rootPitch, u8 keyLo, u8 keyHi, u8 velLo, u8 velHi, u8 channels, i16 gainCb, u32 offset, u32 len
+ *   Concatenated audio payloads (MP3/OGG/AAC decodable by Web Audio `decodeAudioData`).
+ */
+export function parseMpk1(arrayBuffer) {
+  const bytes = arrayBuffer instanceof Uint8Array ? arrayBuffer : new Uint8Array(arrayBuffer);
+  if (bytes.length < 36) {
+    throw new Error("Invalid MPK1 piano pack: file too short");
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+  if (magic !== "MPK1") {
+    throw new Error(`Invalid MPK1 piano pack: bad magic "${magic}"`);
+  }
+  const version = dv.getUint16(4, true);
+  if (version !== 1) {
+    throw new Error(`Unsupported MPK1 version: ${version}`);
+  }
+  const zoneCount = dv.getUint16(6, true);
+  const sampleRate = dv.getUint32(8, true);
+  const flags = dv.getUint32(12, true);
+  const metaLen = dv.getUint32(16, true);
+  if (zoneCount <= 0 || zoneCount > 4096) {
+    throw new Error(`Invalid MPK1 zone count: ${zoneCount}`);
+  }
+  if (sampleRate < 8000 || sampleRate > 192000) {
+    throw new Error(`Invalid MPK1 sample rate: ${sampleRate}`);
+  }
+  const dirOff = 20 + metaLen;
+  const payloadBase = dirOff + zoneCount * 16;
+  if (payloadBase > bytes.length) {
+    throw new Error("Invalid MPK1 piano pack: truncated directory");
+  }
+  let meta = {};
+  if (metaLen > 0) {
+    try {
+      const metaText = new TextDecoder("utf-8").decode(bytes.subarray(20, 20 + metaLen));
+      meta = JSON.parse(metaText);
+    } catch {
+      meta = {};
+    }
+  }
+  const zones = [];
+  for (let i = 0; i < zoneCount; i++) {
+    const o = dirOff + i * 16;
+    const rootPitch = bytes[o] & 127;
+    const keyLo = bytes[o + 1] & 127;
+    const keyHi = bytes[o + 2] & 127;
+    const velLo = bytes[o + 3] & 127;
+    const velHi = bytes[o + 4] & 127;
+    const channels = bytes[o + 5] === 1 ? 1 : 2;
+    const gainCb = dv.getInt16(o + 6, true);
+    const relOffset = dv.getUint32(o + 8, true);
+    const len = dv.getUint32(o + 12, true);
+    const absStart = payloadBase + relOffset;
+    if (len === 0 || absStart + len > bytes.length) {
+      throw new Error(`Invalid MPK1 zone ${i}: payload out of bounds`);
+    }
+    zones.push({
+      rootPitch,
+      keyLo,
+      keyHi,
+      velLo,
+      velHi,
+      channels,
+      gainCb,
+      audioBytes: bytes.subarray(absStart, absStart + len),
+    });
+  }
+  return { version, zoneCount, sampleRate, flags, meta, zones };
+}
+
+function resampleChannelLinear(src, srcRate, dstRate) {
+  if (srcRate === dstRate || src.length < 2) return src;
+  const dstLen = Math.max(2, Math.round((src.length * dstRate) / srcRate));
+  const out = new Float32Array(dstLen);
+  const ratio = srcRate / dstRate;
+  const last = src.length - 1;
+  for (let i = 0; i < dstLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = src[idx < last ? idx : last];
+    const s1 = src[idx + 1 < last ? idx + 1 : last];
+    out[i] = s0 + frac * (s1 - s0);
+  }
+  return out;
+}
+
+/**
+ * Pack decoded stereo/mono Float32 zones into the in-WASM `MUJP` Int16 LE binary bank.
+ */
+export function packMujp(decodedZones, sampleRate, channels = 2) {
+  const ch = channels === 1 ? 1 : 2;
+  const zoneCount = decodedZones.length;
+  let totalFrames = 0;
+  for (const z of decodedZones) {
+    totalFrames += z.left.length;
+  }
+  const pcmOffset = 16 + zoneCount * 20;
+  const totalBytes = pcmOffset + totalFrames * ch * 2;
+  const out = new Uint8Array(totalBytes);
+  const dv = new DataView(out.buffer);
+
+  // Header (16 bytes)
+  out[0] = 77; // M
+  out[1] = 85; // U
+  out[2] = 74; // J
+  out[3] = 80; // P
+  dv.setUint16(4, 1, true);
+  dv.setUint16(6, zoneCount, true);
+  dv.setUint32(8, sampleRate, true);
+  dv.setUint32(12, ch, true);
+
+  let frameCursor = 0;
+  let pcmByteCursor = pcmOffset;
+  for (let i = 0; i < zoneCount; i++) {
+    const z = decodedZones[i];
+    const left = z.left;
+    const right = z.right || left;
+    const frameCount = left.length;
+    const o = 16 + i * 20;
+    out[o] = z.rootPitch & 127;
+    out[o + 1] = z.keyLo & 127;
+    out[o + 2] = z.keyHi & 127;
+    out[o + 3] = z.velLo & 127;
+    out[o + 4] = z.velHi & 127;
+    out[o + 5] = z.rootPitch >= 90 ? 1 : 0; // bit 0: undamped high register
+    dv.setInt16(o + 6, z.gainCb | 0, true);
+    dv.setUint32(o + 8, frameCursor, true);
+    dv.setUint32(o + 12, frameCount, true);
+    dv.setUint16(o + 16, z.releaseMs | 0, true);
+    dv.setUint16(o + 18, 0, true);
+
+    if (ch === 2) {
+      for (let f = 0; f < frameCount; f++) {
+        const l = Math.max(-1, Math.min(1, left[f]));
+        const r = Math.max(-1, Math.min(1, right[f]));
+        dv.setInt16(pcmByteCursor, Math.round(l * 32767), true);
+        dv.setInt16(pcmByteCursor + 2, Math.round(r * 32767), true);
+        pcmByteCursor += 4;
+      }
+    } else {
+      for (let f = 0; f < frameCount; f++) {
+        const s = Math.max(-1, Math.min(1, left[f]));
+        dv.setInt16(pcmByteCursor, Math.round(s * 32767), true);
+        pcmByteCursor += 2;
+      }
+    }
+    frameCursor += frameCount;
+  }
+  return out;
+}
+
+/**
+ * Decode an `MPK1` container into an in-WASM `MUJP` stereo Int16 PCM bank in small batches
+ * so decoding never blocks UI frames or audio playback.
+ */
+export async function decodeMpk1ToMujp(arrayBuffer, decodeAudioFn, options = {}) {
+  const pack = parseMpk1(arrayBuffer);
+  const targetRate = options.targetSampleRate || pack.sampleRate || 32000;
+  const concurrency = Math.max(1, Math.min(12, options.concurrency || 6));
+  const onProgress = typeof options.onProgress === "function" ? options.onProgress : null;
+
+  const decodedZones = new Array(pack.zones.length);
+  let decodedCount = 0;
+  let nextIdx = 0;
+
+  async function worker() {
+    while (nextIdx < pack.zones.length) {
+      const idx = nextIdx++;
+      const z = pack.zones[idx];
+      // Copy slice into a standalone ArrayBuffer because Web Audio decodeAudioData detaches its input
+      const copy = z.audioBytes.slice().buffer;
+      const audioBuf = await decodeAudioFn(copy);
+      const srcRate = audioBuf.sampleRate || targetRate;
+      const rawL = audioBuf.getChannelData(0);
+      const rawR = audioBuf.numberOfChannels > 1 ? audioBuf.getChannelData(1) : rawL;
+      const left = resampleChannelLinear(rawL, srcRate, targetRate);
+      const right = rawR === rawL ? left : resampleChannelLinear(rawR, srcRate, targetRate);
+      decodedZones[idx] = {
+        rootPitch: z.rootPitch,
+        keyLo: z.keyLo,
+        keyHi: z.keyHi,
+        velLo: z.velLo,
+        velHi: z.velHi,
+        gainCb: z.gainCb,
+        releaseMs: 0,
+        left,
+        right,
+      };
+      decodedCount++;
+      if (onProgress) onProgress({ decoded: decodedCount, total: pack.zones.length });
+    }
+  }
+
+  const workers = [];
+  const workerCount = Math.min(concurrency, pack.zones.length);
+  for (let w = 0; w < workerCount; w++) workers.push(worker());
+  await Promise.all(workers);
+
+  const mujpBytes = packMujp(decodedZones, targetRate, 2);
+  return {
+    mujpBytes,
+    zones: decodedZones.length,
+    sampleRate: targetRate,
+    meta: pack.meta,
+  };
+}
+
+// --- Pure-Pion WebAssembly 16-Channel GM + SoundFont2 + Multi-Velocity Piano Synthesizer ---
 
 export class MujicaPianoSynth {
   constructor(options = {}) {
@@ -152,6 +371,12 @@ export class MujicaPianoSynth {
     this._sf2Raw = null; // { bytes: Uint8Array, name: string, presets: number }
     this._sf2Sent = false;
     this.sf2 = null; // Public status descriptor `{ fileName, presets }`
+    this._pianoRaw = null; // { bytes: Uint8Array, name: string, zones: number, meta: object }
+    this._pianoSent = false;
+    this._pianoLoadPromise = null;
+    this._pianoLoadUrl = null;
+    this._pianoLoadGen = 0;
+    this.pianoPack = null; // Public status descriptor `{ name, zones, state, meta }`
     this.masterPct = 85;
     this.channels = Array.from({ length: 16 }, (_, i) => ({
       bank: i === 9 ? 128 : 0,
@@ -283,6 +508,14 @@ export class MujicaPianoSynth {
           if (this.onStatus && msg.presets > 0) {
             this.onStatus(`SF2 ready: ${msg.name} (${msg.presets} presets · Pion WASM)`);
           }
+        } else if (msg.type === "pianoLoaded") {
+          if (this.pianoPack) {
+            this.pianoPack.zones = msg.zones;
+            this.pianoPack.state = msg.zones > 0 ? "ready" : "error";
+          }
+          if (this.onStatus && msg.zones > 0) {
+            this.onStatus(`Piano HD ready: ${msg.name} (${msg.zones} stereo zones · Pion WASM)`);
+          }
         } else if (msg.type === "error") {
           console.error("[mujica-pion-synth worklet]", msg.message);
           if (!this._ready) reject(new Error(msg.message));
@@ -295,13 +528,21 @@ export class MujicaPianoSynth {
   }
 
   async _startScriptProcessorFallback(ctx, wasmBytes) {
-    const rtUrl = new URL("./pion_wasm_rt_web.min.mjs", import.meta.url).href;
+    const rtUrl = new URL("./pion_synth_rt.mjs", import.meta.url).href;
     const { createPionRuntime } = await import(rtUrl);
     const rt = createPionRuntime({
       print: () => {},
       println: () => {},
       eprintln: (s) => console.error("[mujica-pion-synth]", s),
     });
+    if (rt.imports && rt.imports.pion_rt) {
+      if (!rt.imports.pion_rt.invar_hostapi_in_render_wake) {
+        rt.imports.pion_rt.invar_hostapi_in_render_wake = () => 0;
+      }
+      if (!rt.imports.pion_rt.invar_hostapi_call_native_wake) {
+        rt.imports.pion_rt.invar_hostapi_call_native_wake = () => 0;
+      }
+    }
     const { instance } = await WebAssembly.instantiate(wasmBytes, rt.imports);
     const exp = instance.exports;
     rt.bindExports(exp);
@@ -320,7 +561,7 @@ export class MujicaPianoSynth {
       const outR = ev.outputBuffer.getChannelData(1);
       const frames = outL.length;
       const rendered = exp.synth_render(frames);
-      const mem = rt.getMemory();
+      const mem = exp.memory || (typeof rt.getMemory === "function" ? rt.getMemory() : null);
       if (!mem) return;
       if (mem.buffer !== this._fallbackCachedBuf) {
         this._fallbackCachedBuf = mem.buffer;
@@ -362,14 +603,25 @@ export class MujicaPianoSynth {
         this._sendImmediate({ type: "cc", ch, cc: 64, val: 127 });
       }
     }
-    // 2. Pending SoundFont2 binary
+    // 2. Pending SoundFont2 binary & Dedicated Multi-Velocity Piano Pack
     if (this._sf2Raw && !this._sf2Sent) {
       this._pushSf2ToEngine(this._sf2Raw.bytes, this._sf2Raw.name);
+    }
+    if (this._pianoRaw && !this._pianoSent) {
+      this._pushPianoToEngine(this._pianoRaw.bytes, this._pianoRaw.name);
     }
     // 3. Flush queued note/control commands
     const q = this._queue;
     this._queue = [];
     for (const msg of q) this._sendImmediate(msg);
+  }
+
+  _getFallbackMemory() {
+    if (this._fallbackExp && this._fallbackExp.memory) return this._fallbackExp.memory;
+    if (this._fallbackRt && typeof this._fallbackRt.getMemory === "function") {
+      return this._fallbackRt.getMemory();
+    }
+    return null;
   }
 
   _pushSf2ToEngine(u8, name) {
@@ -381,12 +633,36 @@ export class MujicaPianoSynth {
     }
     if (this._fallbackRt && this._fallbackExp) {
       const ptr = this._fallbackRt.imports.pion_rt.pion_ptr_alloc(BigInt(u8.length));
-      new Uint8Array(this._fallbackRt.getMemory().buffer, Number(ptr), u8.length).set(u8);
+      const mem = this._getFallbackMemory();
+      new Uint8Array(mem.buffer, Number(ptr), u8.length).set(u8);
       const presets = this._fallbackExp.synth_load_sf2(ptr, u8.length);
       this._fallbackCachedBuf = null;
       if (this.sf2) this.sf2.presets = presets;
       if (this.onStatus && presets > 0) {
         this.onStatus(`SF2 ready: ${name} (${presets} presets · Pion WASM)`);
+      }
+    }
+  }
+
+  _pushPianoToEngine(u8, name) {
+    this._pianoSent = true;
+    if (this.workletNode) {
+      const copy = u8.slice().buffer;
+      this.workletNode.port.postMessage({ type: "piano", buffer: copy, name }, [copy]);
+      return;
+    }
+    if (this._fallbackRt && this._fallbackExp && typeof this._fallbackExp.synth_load_piano === "function") {
+      const ptr = this._fallbackRt.imports.pion_rt.pion_ptr_alloc(BigInt(u8.length));
+      const mem = this._getFallbackMemory();
+      new Uint8Array(mem.buffer, Number(ptr), u8.length).set(u8);
+      const zones = this._fallbackExp.synth_load_piano(ptr, u8.length);
+      this._fallbackCachedBuf = null;
+      if (this.pianoPack) {
+        this.pianoPack.zones = zones;
+        this.pianoPack.state = zones > 0 ? "ready" : "error";
+      }
+      if (this.onStatus && zones > 0) {
+        this.onStatus(`Piano HD ready: ${name} (${zones} stereo zones · Pion WASM)`);
       }
     }
   }
@@ -439,6 +715,11 @@ export class MujicaPianoSynth {
         exp.synth_init(this.ctx ? this.ctx.sampleRate : 48000);
         this._fallbackCachedBuf = null;
         break;
+      case "clearPiano":
+        if (typeof exp.synth_clear_piano === "function") {
+          exp.synth_clear_piano();
+        }
+        break;
       default:
         break;
     }
@@ -463,7 +744,170 @@ export class MujicaPianoSynth {
     this.sf2 = null;
     if (this._ready) {
       this._sendImmediate({ type: "clearSf2" });
+      this._pianoSent = false;
       this._syncInitialState();
+    }
+  }
+
+  /**
+   * Decode a compressed `MPK1` multi-velocity stereo piano pack and upload the resulting
+   * `MUJP` stereo Int16 PCM bank into the Pion WASM synthesizer without blocking audio.
+   */
+  async loadPianoPack(arrayBuffer, fileName = "Salamander Grand Piano", options = {}) {
+    const gen = options._gen ?? ++this._pianoLoadGen;
+    if (options._gen === undefined) {
+      this._pianoLoadPromise = null;
+      this._pianoLoadUrl = null;
+    }
+    let tempDecodeCtx = null;
+    let shouldCloseTempCtx = false;
+    const decodeAudioFn =
+      typeof options.decodeAudioData === "function"
+        ? options.decodeAudioData
+        : (buf) => {
+            let decodeCtx = this.ctx;
+            if (!decodeCtx || typeof decodeCtx.decodeAudioData !== "function") {
+              if (!tempDecodeCtx) {
+                const OfflineAC = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
+                const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+                if (OfflineAC) {
+                  tempDecodeCtx = new OfflineAC(2, 1, 32000);
+                } else if (AC) {
+                  tempDecodeCtx = new AC();
+                  shouldCloseTempCtx = typeof tempDecodeCtx.close === "function";
+                }
+              }
+              decodeCtx = tempDecodeCtx;
+            }
+            if (!decodeCtx || typeof decodeCtx.decodeAudioData !== "function") {
+              return Promise.reject(new Error("Web Audio decodeAudioData is unavailable"));
+            }
+            return decodeCtx.decodeAudioData(buf);
+          };
+
+    if (gen === this._pianoLoadGen) {
+      this.pianoPack = { name: fileName, zones: 0, state: "decoding", meta: {} };
+    }
+    let decoded;
+    try {
+      decoded = await decodeMpk1ToMujp(arrayBuffer, decodeAudioFn, {
+        concurrency: options.concurrency || 6,
+        onProgress: options.onProgress,
+      });
+    } catch (err) {
+      if (gen === this._pianoLoadGen) {
+        this.pianoPack = {
+          name: fileName,
+          zones: 0,
+          state: "error",
+          meta: {},
+          error: String(err?.message || err),
+        };
+      }
+      throw err;
+    } finally {
+      if (shouldCloseTempCtx && tempDecodeCtx) {
+        tempDecodeCtx.close().catch(() => {});
+      }
+    }
+    if (gen !== this._pianoLoadGen) {
+      return {
+        name: (decoded.meta && decoded.meta.name) || fileName,
+        zones: 0,
+        sampleRate: decoded.sampleRate,
+        pcmBytes: 0,
+        engine: this.engine,
+        cancelled: true,
+      };
+    }
+    const displayName = (decoded.meta && decoded.meta.name) || fileName;
+    this._pianoRaw = {
+      bytes: decoded.mujpBytes,
+      name: displayName,
+      zones: decoded.zones,
+      meta: decoded.meta || {},
+    };
+    this._pianoSent = false;
+    this.pianoPack = {
+      name: displayName,
+      zones: decoded.zones,
+      state: this._ready ? "loading" : "ready",
+      meta: decoded.meta || {},
+    };
+    if (this._ready) {
+      this._pushPianoToEngine(this._pianoRaw.bytes, displayName);
+    } else if (this.onStatus) {
+      this.onStatus(`Piano HD ready: ${displayName} (${decoded.zones} stereo zones · Pion WASM)`);
+    }
+    return {
+      name: displayName,
+      zones: decoded.zones,
+      sampleRate: decoded.sampleRate,
+      pcmBytes: decoded.mujpBytes.byteLength,
+      engine: this.engine,
+    };
+  }
+
+  /**
+   * Lazy-load an `MPK1` piano pack from a URL with Cache API persistence and deduplication.
+   * Safe to call in the background while A320U.sf2 handles immediate playback.
+   */
+  loadPianoPackFromUrl(url, options = {}) {
+    if (this._pianoLoadPromise && this._pianoLoadUrl === url) {
+      return this._pianoLoadPromise;
+    }
+    const name = options.name || "Salamander Grand Piano";
+    const gen = ++this._pianoLoadGen;
+    this._pianoLoadUrl = url;
+    const promise = (async () => {
+      this.pianoPack = { name, zones: 0, state: "downloading", meta: {} };
+      let buf = null;
+      const cacheStorage = typeof globalThis.caches !== "undefined" ? globalThis.caches : null;
+      let cache = null;
+      if (cacheStorage && options.cache !== false) {
+        try {
+          cache = await cacheStorage.open(PIANO_PACK_CACHE_NAME);
+          const cached = await cache.match(url);
+          if (cached && cached.ok) {
+            buf = await cached.arrayBuffer();
+          }
+        } catch {
+          cache = null;
+          buf = null;
+        }
+      }
+      if (!buf) {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
+        const clone = cache ? resp.clone() : null;
+        buf = await resp.arrayBuffer();
+        if (cache && clone) cache.put(url, clone).catch(() => {});
+      }
+      if (gen !== this._pianoLoadGen) {
+        return { name, zones: 0, sampleRate: 0, pcmBytes: 0, engine: this.engine, cancelled: true };
+      }
+      return await this.loadPianoPack(buf, name, { ...options, _gen: gen });
+    })().catch((err) => {
+      if (gen === this._pianoLoadGen) {
+        this._pianoLoadPromise = null;
+        this._pianoLoadUrl = null;
+        this.pianoPack = { name, zones: 0, state: "error", meta: {}, error: String(err?.message || err) };
+      }
+      throw err;
+    });
+    this._pianoLoadPromise = promise;
+    return promise;
+  }
+
+  clearPianoPack() {
+    this._pianoLoadGen += 1;
+    this._pianoRaw = null;
+    this._pianoSent = false;
+    this._pianoLoadPromise = null;
+    this._pianoLoadUrl = null;
+    this.pianoPack = null;
+    if (this._ready) {
+      this._sendImmediate({ type: "clearPiano" });
     }
   }
 

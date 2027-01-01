@@ -1,9 +1,9 @@
-// AudioWorkletProcessor running Mujica Studio's pure-Pion WebAssembly SoundFont2 + GM Synthesizer.
-// Zero JS DSP: all SF2 RIFF parsing, 64-voice polyphonic resampling, AHDSR envelopes,
+// AudioWorkletProcessor running Mujica Studio's pure-Pion WebAssembly SoundFont2 + Multi-Velocity Piano + GM Synthesizer.
+// Zero JS DSP: all SF2 RIFF & MUJP stereo piano parsing, 64-voice polyphonic resampling, AHDSR envelopes,
 // acoustic hammer-brightness filtering, stereo early reflections, and concert-hall Freeverb
 // execute inside `mujica_synth.wasm` on the dedicated real-time audio rendering thread.
 
-import { createPionRuntime } from "./pion_wasm_rt_web.min.mjs";
+import { createPionRuntime } from "./pion_synth_rt.mjs";
 
 class MujicaPionSynthProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -27,15 +27,21 @@ class MujicaPionSynthProcessor extends AudioWorkletProcessor {
         return;
       }
       if (!this._ready) {
-        if (msg.type === "sf2") {
-          // Keep only the latest SoundFont queued before boot completes
-          this._pending = this._pending.filter((m) => m.type !== "sf2");
+        if (msg.type === "sf2" || msg.type === "piano") {
+          // Keep only the latest bank queued before boot completes
+          this._pending = this._pending.filter((m) => m.type !== msg.type);
         }
         this._pending.push(msg);
         return;
       }
       this._dispatch(msg);
     };
+  }
+
+  _getMemory() {
+    if (this._exp && this._exp.memory) return this._exp.memory;
+    if (this._rt && typeof this._rt.getMemory === "function") return this._rt.getMemory();
+    return null;
   }
 
   async _boot(wasmBytes) {
@@ -45,6 +51,14 @@ class MujicaPionSynthProcessor extends AudioWorkletProcessor {
         println: () => {},
         eprintln: (s) => this.port.postMessage({ type: "error", message: String(s) }),
       });
+      if (rt.imports && rt.imports.pion_rt) {
+        if (!rt.imports.pion_rt.invar_hostapi_in_render_wake) {
+          rt.imports.pion_rt.invar_hostapi_in_render_wake = () => 0;
+        }
+        if (!rt.imports.pion_rt.invar_hostapi_call_native_wake) {
+          rt.imports.pion_rt.invar_hostapi_call_native_wake = () => 0;
+        }
+      }
       const { instance } = await WebAssembly.instantiate(wasmBytes, rt.imports);
       const exp = instance.exports;
       rt.bindExports(exp);
@@ -58,7 +72,7 @@ class MujicaPionSynthProcessor extends AudioWorkletProcessor {
       this._refreshViews();
       this._ready = true;
 
-      // Flush any commands/SF2 queued during WASM instantiation
+      // Flush any commands/SF2/piano pack queued during WASM instantiation
       const queued = this._pending;
       this._pending = [];
       for (const m of queued) this._dispatch(m);
@@ -74,7 +88,7 @@ class MujicaPionSynthProcessor extends AudioWorkletProcessor {
 
   _refreshViews() {
     if (!this._rt || !this._exp) return;
-    const mem = this._rt.getMemory();
+    const mem = this._getMemory();
     if (!mem) return;
     const buf = mem.buffer;
     if (buf !== this._cachedBuf) {
@@ -94,7 +108,7 @@ class MujicaPionSynthProcessor extends AudioWorkletProcessor {
         return;
       }
       const ptr = this._rt.imports.pion_rt.pion_ptr_alloc(BigInt(u8.length));
-      const mem = this._rt.getMemory();
+      const mem = this._getMemory();
       new Uint8Array(mem.buffer, Number(ptr), u8.length).set(u8);
       const presets = this._exp.synth_load_sf2(ptr, u8.length);
       // Memory may have grown during SF2 allocation -> refresh Float64Array views
@@ -105,6 +119,34 @@ class MujicaPionSynthProcessor extends AudioWorkletProcessor {
       this.port.postMessage({
         type: "error",
         message: `SF2 load failed (${name}): ${err && err.message ? err.message : String(err)}`,
+      });
+    }
+  }
+
+  _loadPiano(buffer, name) {
+    try {
+      if (typeof this._exp.synth_load_piano !== "function") {
+        this.port.postMessage({ type: "pianoLoaded", name, zones: 0 });
+        return;
+      }
+      const u8 = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+      if (u8.length < 36) {
+        this.port.postMessage({ type: "pianoLoaded", name, zones: 0 });
+        return;
+      }
+      const ptr = this._rt.imports.pion_rt.pion_ptr_alloc(BigInt(u8.length));
+      const mem = this._getMemory();
+      new Uint8Array(mem.buffer, Number(ptr), u8.length).set(u8);
+      const zones = this._exp.synth_load_piano(ptr, u8.length);
+      // Memory may have grown during MUJP allocation -> refresh Float64Array views
+      this._cachedBuf = null;
+      this._refreshViews();
+      this.port.postMessage({ type: "pianoLoaded", name, zones });
+    } catch (err) {
+      this.port.postMessage({ type: "pianoLoaded", name, zones: 0 });
+      this.port.postMessage({
+        type: "error",
+        message: `Piano pack load failed (${name}): ${err && err.message ? err.message : String(err)}`,
       });
     }
   }
@@ -144,6 +186,14 @@ class MujicaPionSynthProcessor extends AudioWorkletProcessor {
         exp.synth_init(sampleRate);
         this._cachedBuf = null;
         this._refreshViews();
+        break;
+      case "piano":
+        this._loadPiano(msg.buffer, msg.name || "Salamander Grand Piano");
+        break;
+      case "clearPiano":
+        if (typeof exp.synth_clear_piano === "function") {
+          exp.synth_clear_piano();
+        }
         break;
       default:
         break;
