@@ -250,10 +250,10 @@ fn new_stereo_reverb(sr : Double) -> StereoReverb {
     er_taps_l,
     er_taps_r,
     lines,
-    feedback: 0.84,
-    damp: 0.44,
-    wet: 0.28,
-    er_wet: 0.16,
+    feedback: 0.855,
+    damp: 0.56,
+    wet: 0.30,
+    er_wet: 0.22,
     tail_samples: 0,
   }
 }
@@ -694,9 +694,15 @@ fn RealtimeSynth::trigger_piano_zone(
   let v = self.voices[slot]
   self.age_counter += 1
 
-  // Apply incremental Railsback stretched tuning when transposing away from recorded root pitch
+  // Organic per-keystroke micro-variation (unison beating + hammer-felt jitter) to eliminate machine-gun repetition
+  self.rng_state = (self.rng_state * 1664525 + 1013904223) & 0x7FFFFFFF
+  let rr_pitch = ((self.rng_state.to_double() / 1073741824.0) - 1.0) * 0.0040 // ±0.40 cents
+  self.rng_state = (self.rng_state * 1664525 + 1013904223) & 0x7FFFFFFF
+  let rr_bright = 1.0 + ((self.rng_state.to_double() / 1073741824.0) - 1.0) * 0.045
+
+  // Apply incremental Railsback stretched tuning + subtle unison micro-drift
   let stretch_delta_st = (piano_stretch_cents(pitch) - piano_stretch_cents(z.root_pitch)) * 0.01
-  let semitones = (pitch - z.root_pitch).to_double() + stretch_delta_st
+  let semitones = (pitch - z.root_pitch).to_double() + stretch_delta_st + rr_pitch
   let rate = (bank.sample_rate.to_double() * self.inv_sr) * (2.0).pow(semitones / 12.0)
 
   // Continuous concert grand velocity curve with realistic pp->fff dynamic range (~36 dB):
@@ -724,23 +730,21 @@ fn RealtimeSynth::trigger_piano_zone(
   let rel_samples = rt_max((rel_ms * 0.001) * self.sample_rate, 64.0)
   let rel_mul = (-6.907755278982137 / rel_samples).exp()
 
-  // Time-varying dynamic hammer brightness filter:
-  // Real felt hammers compress nonlinearly at high velocity, exciting bright upper partials on
-  // attack that rapidly warm into a singing woody sustain, then darken as felt dampers touch.
+  // Silky NOIRE Pure concert-grand brightness sweep: hushed & velvet-warm at pp, singing & open at ff
   let is_bright = self.channels[ch].program == 1
   let bright_boost = if is_bright { 1600.0 } else { 0.0 }
   let pitch_bright = rt_clamp((pitch - 21).to_double() / 87.0, 0.0, 1.0)
   let fc_atk = rt_clamp(
-    1400.0 + bright_boost + vel_norm.pow(1.65) * 17600.0 + pitch_bright * 1800.0,
-    1350.0,
-    19600.0,
+    (1100.0 + bright_boost + vel_norm.pow(1.75) * 15800.0 + pitch_bright * 1500.0) * rr_bright,
+    1050.0,
+    18500.0,
   )
   let fc_sus = rt_clamp(
-    720.0 + bright_boost * 0.5 + vel_norm.pow(1.40) * 3900.0 + pitch_bright * 1100.0,
-    700.0,
-    6000.0,
+    (580.0 + bright_boost * 0.5 + vel_norm.pow(1.45) * 3500.0 + pitch_bright * 950.0) * rr_bright,
+    560.0,
+    5200.0,
   )
-  let fc_rel = rt_clamp(460.0 + (pitch - 21).to_double() * 6.0, 440.0, 1050.0)
+  let fc_rel = rt_clamp(400.0 + (pitch - 21).to_double() * 5.2, 380.0, 920.0)
 
   let lpf_atk_alpha = if fc_atk >= 18500.0 {
     1.0

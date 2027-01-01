@@ -81,20 +81,55 @@ pub fn StereoBiquad::clear(self : StereoBiquad) -> Unit {
   self.y2_r = 0.0
 }
 
-/// 3-band stereo spruce soundboard modal resonator + upper-mid nasal dip.
+/// 5-band Yamaha CFX-inspired spruce soundboard modal resonator + stereo piano-lid early
+/// reflections + M/S sub-bass centering (warm, intimate, non-harsh "Pure" concert grand voicing).
 pub struct SoundboardBody {
-  modal_low : StereoBiquad    // ~112/118 Hz grand rim & cavity fullness
-  modal_warm : StereoBiquad   // ~275/292 Hz spruce soundboard warmth
-  modal_sing : StereoBiquad   // ~640/675 Hz singing mid-wood core
-  modal_tame : StereoBiquad   // ~1950/2080 Hz gentle boxiness taming
+  modal_low : StereoBiquad    // ~96/102 Hz deep 9-ft CFX rim & cavity fullness
+  modal_warm : StereoBiquad   // ~245/260 Hz warm spruce soundboard core
+  modal_sing : StereoBiquad   // ~580/615 Hz singing mid-wood resonance
+  modal_tame : StereoBiquad   // ~2350/2520 Hz velvet dip removing metallic digital glare
+  modal_air : StereoBiquad    // ~6400/6800 Hz delicate close-mic silk air
+  lid_buf_l : Array[Double]
+  lid_buf_r : Array[Double]
+  lid_len_l : Int
+  lid_len_r : Int
+  mut lid_idx_l : Int
+  mut lid_idx_r : Int
+  mut lid_lp_l : Double
+  mut lid_lp_r : Double
+  lid_lp_alpha : Double
+  mut side_hp_z : Double
+  side_hp_alpha : Double
 }
 
 pub fn SoundboardBody::new(sr : Double) -> SoundboardBody {
+  let ll_raw = (0.0023 * sr).round().to_int()
+  let lr_raw = (0.0039 * sr).round().to_int()
+  let lid_len_l = if ll_raw < 16 { 16 } else { ll_raw }
+  let lid_len_r = if lr_raw < 24 { 24 } else { lr_raw }
+  let lid_buf_l : Array[Double] = []
+  let lid_buf_r : Array[Double] = []
+  let mut i = 0
+  while i < lid_len_l { lid_buf_l.push(0.0); i += 1 }
+  i = 0
+  while i < lid_len_r { lid_buf_r.push(0.0); i += 1 }
   SoundboardBody::{
-    modal_low: new_stereo_peaking(sr, 112.0, 118.0, 1.05, 2.2),
-    modal_warm: new_stereo_peaking(sr, 275.0, 292.0, 1.35, 1.7),
-    modal_sing: new_stereo_peaking(sr, 640.0, 675.0, 1.55, 1.1),
-    modal_tame: new_stereo_peaking(sr, 1950.0, 2080.0, 1.20, -0.8),
+    modal_low: new_stereo_peaking(sr, 96.0, 102.0, 0.95, 3.1),
+    modal_warm: new_stereo_peaking(sr, 245.0, 260.0, 1.25, 2.3),
+    modal_sing: new_stereo_peaking(sr, 580.0, 615.0, 1.45, 1.2),
+    modal_tame: new_stereo_peaking(sr, 2350.0, 2520.0, 1.10, -2.2),
+    modal_air: new_stereo_peaking(sr, 6400.0, 6800.0, 0.85, 1.1),
+    lid_buf_l,
+    lid_buf_r,
+    lid_len_l,
+    lid_len_r,
+    lid_idx_l: 0,
+    lid_idx_r: 0,
+    lid_lp_l: 0.0,
+    lid_lp_r: 0.0,
+    lid_lp_alpha: pm_clamp(1.0 - (-pm_two_pi * 4200.0 / sr).exp(), 0.05, 0.95),
+    side_hp_z: 0.0,
+    side_hp_alpha: pm_clamp(1.0 - (-pm_two_pi * 165.0 / sr).exp(), 0.002, 0.20),
   }
 }
 
@@ -103,6 +138,16 @@ pub fn SoundboardBody::clear(self : SoundboardBody) -> Unit {
   self.modal_warm.clear()
   self.modal_sing.clear()
   self.modal_tame.clear()
+  self.modal_air.clear()
+  let mut i = 0
+  while i < self.lid_len_l { self.lid_buf_l[i] = 0.0; i += 1 }
+  i = 0
+  while i < self.lid_len_r { self.lid_buf_r[i] = 0.0; i += 1 }
+  self.lid_idx_l = 0
+  self.lid_idx_r = 0
+  self.lid_lp_l = 0.0
+  self.lid_lp_r = 0.0
+  self.side_hp_z = 0.0
 }
 
 fn biquad_process_block(
@@ -143,6 +188,55 @@ pub fn SoundboardBody::process_block(
   biquad_process_block(self.modal_warm, buf_l, buf_r, frames)
   biquad_process_block(self.modal_sing, buf_l, buf_r, frames)
   biquad_process_block(self.modal_tame, buf_l, buf_r, frames)
+  biquad_process_block(self.modal_air, buf_l, buf_r, frames)
+
+  // Intimate close-mic piano-lid early reflections (2.3 ms L / 3.9 ms R) + M/S bass centering
+  let lid_l = self.lid_buf_l
+  let lid_r = self.lid_buf_r
+  let ll = self.lid_len_l
+  let lr = self.lid_len_r
+  let mut il = self.lid_idx_l
+  let mut ir = self.lid_idx_r
+  let mut lp_l = self.lid_lp_l
+  let mut lp_r = self.lid_lp_r
+  let lpa = self.lid_lp_alpha
+  let mut side_z = self.side_hp_z
+  let sa = self.side_hp_alpha
+
+  let mut i = 0
+  while i < frames {
+    let xl = buf_l[i]
+    let xr = buf_r[i]
+
+    // Read delayed wooden lid bounce and cross-feed gently into opposite stereo mic
+    let dl = lid_l[il]
+    let dr = lid_r[ir]
+    lp_l = lp_l + lpa * (dl - lp_l)
+    lp_r = lp_r + lpa * (dr - lp_r)
+    lid_l[il] = xl
+    lid_r[ir] = xr
+    il += 1
+    if il >= ll { il = 0 }
+    ir += 1
+    if ir >= lr { ir = 0 }
+
+    let wl = xl + lp_l * 0.08 + lp_r * 0.11
+    let wr = xr + lp_r * 0.08 + lp_l * 0.11
+
+    // M/S low-end tightening (< 165 Hz mono-centered for rock-solid CFX bass warmth)
+    let mid = (wl + wr) * 0.5
+    let side = (wl - wr) * 0.5
+    side_z = side_z + sa * (side - side_z)
+    let side_clean = side - side_z * 0.65
+    buf_l[i] = mid + side_clean
+    buf_r[i] = mid - side_clean
+    i += 1
+  }
+  self.lid_idx_l = il
+  self.lid_idx_r = ir
+  self.lid_lp_l = lp_l
+  self.lid_lp_r = lp_r
+  self.side_hp_z = side_z
 }
 
 /// 24-mode Sympathetic String Resonance Matrix (12 pitch classes x 2 octaves: C3..B3 + C4..B4).
