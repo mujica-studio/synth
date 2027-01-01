@@ -197,3 +197,50 @@ pub fn piano_find_zone(bank : PianoBank, pitch : Int, velocity : Int) -> Int {
   }
   best_idx
 }
+
+/// Find primary zone plus optional adjacent velocity layer for smooth crossfading.
+/// Returns `(primary_idx, secondary_idx, secondary_weight)` where `secondary_idx == -1`
+/// if no crossfade is needed and `secondary_weight` is in `0.0..0.5`.
+pub fn piano_find_zone_pair(bank : PianoBank, pitch : Int, velocity : Int) -> (Int, Int, Double) {
+  let primary = piano_find_zone(bank, pitch, velocity)
+  if primary < 0 {
+    return (-1, -1, 0.0)
+  }
+  let zp = bank.zones[primary]
+  let n = bank.zones.length()
+  let xfade_half = 11.0
+
+  // Check proximity to upper velocity boundary (blend with next louder layer on same key range)
+  let dist_hi = (zp.vel_hi - velocity).to_double()
+  if zp.vel_hi < 127 && dist_hi >= 0.0 && dist_hi < xfade_half {
+    let mut i = 0
+    while i < n {
+      if i != primary {
+        let cand = bank.zones[i]
+        if cand.root_pitch == zp.root_pitch && cand.vel_lo == zp.vel_hi + 1 {
+          let w = 0.5 * (1.0 - dist_hi / xfade_half)
+          return (primary, i, w)
+        }
+      }
+      i += 1
+    }
+  }
+
+  // Check proximity to lower velocity boundary (blend with next softer layer on same key range)
+  let dist_lo = (velocity - zp.vel_lo).to_double()
+  if zp.vel_lo > 1 && dist_lo >= 0.0 && dist_lo < xfade_half {
+    let mut i = 0
+    while i < n {
+      if i != primary {
+        let cand = bank.zones[i]
+        if cand.root_pitch == zp.root_pitch && cand.vel_hi + 1 == zp.vel_lo {
+          let w = 0.5 * (1.0 - dist_lo / xfade_half)
+          return (primary, i, w)
+        }
+      }
+      i += 1
+    }
+  }
+
+  (primary, -1, 0.0)
+}
