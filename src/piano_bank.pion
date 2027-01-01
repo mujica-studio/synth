@@ -62,6 +62,66 @@ fn pb_u32(b : Bytes, off : Int) -> Int {
   (b[off + 3].to_int() << 24)
 }
 
+fn pb_sample_abs_max(data : Bytes, pcm_offset : Int, channels : Int, frame_idx : Int) -> Int {
+  let bo = pcm_offset + frame_idx * channels * 2
+  let l = pb_i16(data, bo).abs()
+  if channels == 2 {
+    let r = pb_i16(data, bo + 2).abs()
+    if r > l { r } else { l }
+  } else {
+    l
+  }
+}
+
+/// Trim leading encoder padding / recording silence from a piano sample zone so all velocity
+/// layers align to a consistent ~0.75 ms hammer-strike onset (eliminates 40-50 ms latency and
+/// cross-layer phase comb-filtering while leaving already-aligned synthetic buffers untouched).
+fn trim_zone_onset(
+  data : Bytes,
+  pcm_offset : Int,
+  channels : Int,
+  sample_rate : Int,
+  start_frame : Int,
+  frame_count : Int,
+) -> (Int, Int) {
+  if frame_count < 128 {
+    return (start_frame, frame_count)
+  }
+  let max_scan = sample_rate / 5 // scan up to 200 ms
+  let scan_len = if max_scan < frame_count { max_scan } else { frame_count }
+  let mut peak = 0
+  let mut i = 0
+  while i < scan_len {
+    let a = pb_sample_abs_max(data, pcm_offset, channels, start_frame + i)
+    if a > peak {
+      peak = a
+    }
+    i += 1
+  }
+  if peak < 200 {
+    return (start_frame, frame_count)
+  }
+  let p_thresh = peak * 35 / 1000 // 3.5% of local attack peak (-29 dB)
+  let thresh = if p_thresh > 130 { p_thresh } else { 130 }
+  let mut onset = 0
+  i = 0
+  while i < scan_len {
+    if pb_sample_abs_max(data, pcm_offset, channels, start_frame + i) >= thresh {
+      onset = i
+      break
+    }
+    i += 1
+  }
+  let pre_roll_raw = sample_rate * 3 / 4000 // ~0.75 ms pre-roll to keep initial hammer ramp intact
+  let pre_roll = if pre_roll_raw > 12 { pre_roll_raw } else { 12 }
+  if onset > pre_roll && frame_count - (onset - pre_roll) >= 64 {
+    let trim = onset - pre_roll
+    (start_frame + trim, frame_count - trim)
+  } else {
+    (start_frame, frame_count)
+  }
+}
+
 /// Parse a `MUJP` multi-velocity stereo piano PCM bank.
 /// Returns `None` if the header, zone count, or PCM bounds are invalid.
 pub fn parse_piano_bank(data : Bytes) -> Option[PianoBank] {
@@ -128,6 +188,14 @@ pub fn parse_piano_bank(data : Bytes) -> Option[PianoBank] {
     let release_ms = pb_u16(data, o + 16)
 
     if start_frame >= 0 && frame_count >= 2 && start_frame <= total_frames && frame_count <= total_frames - start_frame {
+      let (aligned_start, aligned_count) = trim_zone_onset(
+        data,
+        pcm_offset,
+        channels,
+        sample_rate,
+        start_frame,
+        frame_count,
+      )
       zones.push(PianoZone::{
         root_pitch: root,
         key_lo: klo,
@@ -136,8 +204,8 @@ pub fn parse_piano_bank(data : Bytes) -> Option[PianoBank] {
         vel_hi: vhi,
         undamped: (flags & 1) != 0,
         gain_cb,
-        start_frame,
-        frame_count,
+        start_frame: aligned_start,
+        frame_count: aligned_count,
         release_ms,
       })
     }
