@@ -654,7 +654,7 @@ test "high-register GM/SF2 pianos release cleanly and non-piano CC64>=64 sustain
   let _ = non_piano.render(128)
   non_piano.note_off(1, 60)
   b = 0
-  while b < 120 {
+  while b < 300 {
     let _ = non_piano.render(128)
     b += 1
   }
@@ -662,7 +662,11 @@ test "high-register GM/SF2 pianos release cleanly and non-piano CC64>=64 sustain
   // Lowering CC64 from 127 to 80 must keep non-piano sustained; lowering below 64 releases it
   non_piano.control_change(1, 64, 127)
   non_piano.control_change(1, 64, 80)
-  let _ = non_piano.render(128)
+  b = 0
+  while b < 300 {
+    let _ = non_piano.render(128)
+    b += 1
+  }
   debug_assert(non_piano.active_voices() == 1, "non-piano stays sustained when lowering CC64 to 80")
   non_piano.control_change(1, 64, 0)
   b = 0
