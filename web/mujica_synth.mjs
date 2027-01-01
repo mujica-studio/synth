@@ -755,6 +755,10 @@ export class MujicaPianoSynth {
    */
   async loadPianoPack(arrayBuffer, fileName = "Salamander Grand Piano", options = {}) {
     const gen = options._gen ?? ++this._pianoLoadGen;
+    if (options._gen === undefined) {
+      this._pianoLoadPromise = null;
+      this._pianoLoadUrl = null;
+    }
     let tempDecodeCtx = null;
     let shouldCloseTempCtx = false;
     const decodeAudioFn =
