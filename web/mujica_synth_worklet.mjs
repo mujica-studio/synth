@@ -143,6 +143,7 @@ class MujicaPionSynthProcessor extends AudioWorkletProcessor {
       this._refreshViews();
       this.port.postMessage({ type: "pianoLoaded", name, zones });
     } catch (err) {
+      this.port.postMessage({ type: "pianoLoaded", name, zones: 0 });
       this.port.postMessage({
         type: "error",
         message: `Piano pack load failed (${name}): ${err && err.message ? err.message : String(err)}`,

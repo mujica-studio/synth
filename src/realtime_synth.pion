@@ -427,22 +427,22 @@ pub fn RealtimeSynth::sf2_preset_count(self : RealtimeSynth) -> Int {
 }
 
 /// Load a dedicated multi-velocity stereo piano PCM bank (`MUJP`).
-/// Softly fades out any active piano voices without interrupting other instruments.
+/// Stops any active voices referencing an older piano bank without interrupting other instruments.
 /// Returns the number of loaded zones (0 on invalid input).
 pub fn RealtimeSynth::load_piano_bank(self : RealtimeSynth, data : Bytes) -> Int {
   match parse_piano_bank(data) {
     Some(bank) => {
-      // Gently fade any active voices referencing an older piano bank
-      let fade_mul = (-6.907755278982137 / (0.025 * self.sample_rate)).exp()
+      // Stop any active voices referencing an older piano bank before swapping buffers
       let mut i = 0
       while i < max_voices {
         let v = self.voices[i]
         if v.active && v.source_kind == 2 {
+          v.active = false
           v.held = false
           v.sustained = false
           v.undamped = false
-          v.env_stage = 5
-          v.rel_mul = fade_mul
+          v.env_stage = 0
+          v.env = 0.0
         }
         i += 1
       }

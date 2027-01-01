@@ -127,7 +127,7 @@ pub fn parse_piano_bank(data : Bytes) -> Option[PianoBank] {
     let frame_count = pb_u32(data, o + 12)
     let release_ms = pb_u16(data, o + 16)
 
-    if start_frame >= 0 && frame_count >= 2 && start_frame + frame_count <= total_frames {
+    if start_frame >= 0 && frame_count >= 2 && start_frame <= total_frames && frame_count <= total_frames - start_frame {
       zones.push(PianoZone::{
         root_pitch: root,
         key_lo: klo,

@@ -207,3 +207,130 @@ test("MujicaPianoSynth.loadPianoPack decodes, queues, and clears cleanly", async
   synth.clearPianoPack();
   assert.equal(synth.pianoPack, null);
 });
+
+test("clearPianoPack during in-flight loadPianoPack cancels resurrection and temp decode context is reused", async () => {
+  const origOffline = globalThis.OfflineAudioContext;
+  let offlineCount = 0;
+  let releaseDecode;
+  globalThis.OfflineAudioContext = class FakeOfflineAC {
+    constructor() {
+      offlineCount += 1;
+    }
+    decodeAudioData() {
+      return new Promise((resolve) => {
+        releaseDecode = () =>
+          resolve({
+            sampleRate: 32000,
+            numberOfChannels: 2,
+            getChannelData: () => new Float32Array(32).fill(0.1),
+          });
+      });
+    }
+  };
+  try {
+    const synth = new MujicaPianoSynth();
+    const mpk = buildSyntheticMpk1([
+      { rootPitch: 60, keyLo: 21, keyHi: 72, velLo: 1, velHi: 127, payload: new Uint8Array([1, 2, 3, 4]) },
+      { rootPitch: 84, keyLo: 73, keyHi: 108, velLo: 1, velHi: 127, payload: new Uint8Array([5, 6, 7, 8]) },
+    ]);
+    // 1. Reuse single OfflineAudioContext across multiple zones when this.ctx is null
+    const synthReuse = new MujicaPianoSynth();
+    globalThis.OfflineAudioContext = class CountingOfflineAC {
+      constructor() { offlineCount += 1; }
+      async decodeAudioData() {
+        return { sampleRate: 32000, numberOfChannels: 2, getChannelData: () => new Float32Array(32).fill(0.2) };
+      }
+    };
+    const resReuse = await synthReuse.loadPianoPack(mpk, "Reuse Grand");
+    assert.equal(resReuse.zones, 2);
+    assert.equal(offlineCount, 1);
+
+    // 2. clearPianoPack() while decoding must prevent resurrection
+    const singleMpk = buildSyntheticMpk1([
+      { rootPitch: 60, keyLo: 21, keyHi: 108, velLo: 1, velHi: 127, payload: new Uint8Array([1, 2, 3, 4]) },
+    ]);
+    const p = synth.loadPianoPack(singleMpk, "Cancelled Grand", {
+      decodeAudioData: () =>
+        new Promise((resolve) => {
+          releaseDecode = () =>
+            resolve({
+              sampleRate: 32000,
+              numberOfChannels: 2,
+              getChannelData: () => new Float32Array(32).fill(0.1),
+            });
+        }),
+    });
+    synth.clearPianoPack();
+    releaseDecode();
+    const cancelledRes = await p;
+    assert.equal(cancelledRes.cancelled, true);
+    assert.equal(synth.pianoPack, null);
+    assert.equal(synth._pianoRaw, null);
+  } finally {
+    if (origOffline === undefined) delete globalThis.OfflineAudioContext;
+    else globalThis.OfflineAudioContext = origOffline;
+  }
+});
+
+test("failing earlier loadPianoPackFromUrl does not clobber newer load or duplicate fetch", async () => {
+  const origFetch = globalThis.fetch;
+  const origCaches = globalThis.caches;
+  const fetchCalls = [];
+  let rejectUrl1;
+  const mpk2 = buildSyntheticMpk1([
+    { rootPitch: 60, keyLo: 21, keyHi: 108, velLo: 1, velHi: 127, payload: new Uint8Array([1, 2, 3, 4]) },
+  ]);
+  globalThis.caches = {
+    async open() {
+      return {
+        async match() { return undefined; },
+        async put() {},
+      };
+    },
+  };
+  globalThis.fetch = (url) => {
+    fetchCalls.push(url);
+    if (url === "/url1.mpk") {
+      return new Promise((_, reject) => { rejectUrl1 = reject; });
+    }
+    if (url === "/url-500.mpk") {
+      return Promise.resolve({ ok: false, status: 500 });
+    }
+    return Promise.resolve({
+      ok: true,
+      clone() { return this; },
+      async arrayBuffer() { return mpk2.buffer; },
+    });
+  };
+  try {
+    const synth = new MujicaPianoSynth();
+    const p1 = synth.loadPianoPackFromUrl("/url1.mpk", { name: "Old Pack" });
+    const p2 = synth.loadPianoPackFromUrl("/url2.mpk", {
+      name: "New Pack",
+      decodeAudioData: async () => ({
+        sampleRate: 32000,
+        numberOfChannels: 2,
+        getChannelData: () => new Float32Array(32).fill(0.25),
+      }),
+    });
+    const r2 = await p2;
+    assert.equal(r2.zones, 1);
+    assert.equal(synth.pianoPack.name, "Test Grand");
+
+    // Reject url1 after url2 finished; url2 state must remain intact
+    rejectUrl1(new Error("network failed"));
+    await assert.rejects(p1, /network failed/);
+    assert.equal(synth.pianoPack.name, "Test Grand");
+    assert.equal(synth.pianoPack.state, "ready");
+
+    // HTTP 500 with Cache API enabled should issue only a single fetch
+    const synth500 = new MujicaPianoSynth();
+    await assert.rejects(synth500.loadPianoPackFromUrl("/url-500.mpk"), /HTTP 500/);
+    assert.equal(fetchCalls.filter((u) => u === "/url-500.mpk").length, 1);
+  } finally {
+    if (origFetch === undefined) delete globalThis.fetch;
+    else globalThis.fetch = origFetch;
+    if (origCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = origCaches;
+  }
+});

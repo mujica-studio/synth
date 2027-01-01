@@ -375,6 +375,7 @@ export class MujicaPianoSynth {
     this._pianoSent = false;
     this._pianoLoadPromise = null;
     this._pianoLoadUrl = null;
+    this._pianoLoadGen = 0;
     this.pianoPack = null; // Public status descriptor `{ name, zones, state, meta }`
     this.masterPct = 85;
     this.channels = Array.from({ length: 16 }, (_, i) => ({
@@ -753,16 +754,26 @@ export class MujicaPianoSynth {
    * `MUJP` stereo Int16 PCM bank into the Pion WASM synthesizer without blocking audio.
    */
   async loadPianoPack(arrayBuffer, fileName = "Salamander Grand Piano", options = {}) {
+    const gen = options._gen ?? ++this._pianoLoadGen;
+    let tempDecodeCtx = null;
+    let shouldCloseTempCtx = false;
     const decodeAudioFn =
       typeof options.decodeAudioData === "function"
         ? options.decodeAudioData
         : (buf) => {
             let decodeCtx = this.ctx;
             if (!decodeCtx || typeof decodeCtx.decodeAudioData !== "function") {
-              const OfflineAC = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
-              const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
-              if (OfflineAC) decodeCtx = new OfflineAC(2, 1, 32000);
-              else if (AC) decodeCtx = new AC();
+              if (!tempDecodeCtx) {
+                const OfflineAC = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
+                const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+                if (OfflineAC) {
+                  tempDecodeCtx = new OfflineAC(2, 1, 32000);
+                } else if (AC) {
+                  tempDecodeCtx = new AC();
+                  shouldCloseTempCtx = typeof tempDecodeCtx.close === "function";
+                }
+              }
+              decodeCtx = tempDecodeCtx;
             }
             if (!decodeCtx || typeof decodeCtx.decodeAudioData !== "function") {
               return Promise.reject(new Error("Web Audio decodeAudioData is unavailable"));
@@ -770,11 +781,41 @@ export class MujicaPianoSynth {
             return decodeCtx.decodeAudioData(buf);
           };
 
-    this.pianoPack = { name: fileName, zones: 0, state: "decoding", meta: {} };
-    const decoded = await decodeMpk1ToMujp(arrayBuffer, decodeAudioFn, {
-      concurrency: options.concurrency || 6,
-      onProgress: options.onProgress,
-    });
+    if (gen === this._pianoLoadGen) {
+      this.pianoPack = { name: fileName, zones: 0, state: "decoding", meta: {} };
+    }
+    let decoded;
+    try {
+      decoded = await decodeMpk1ToMujp(arrayBuffer, decodeAudioFn, {
+        concurrency: options.concurrency || 6,
+        onProgress: options.onProgress,
+      });
+    } catch (err) {
+      if (gen === this._pianoLoadGen) {
+        this.pianoPack = {
+          name: fileName,
+          zones: 0,
+          state: "error",
+          meta: {},
+          error: String(err?.message || err),
+        };
+      }
+      throw err;
+    } finally {
+      if (shouldCloseTempCtx && tempDecodeCtx) {
+        tempDecodeCtx.close().catch(() => {});
+      }
+    }
+    if (gen !== this._pianoLoadGen) {
+      return {
+        name: (decoded.meta && decoded.meta.name) || fileName,
+        zones: 0,
+        sampleRate: decoded.sampleRate,
+        pcmBytes: 0,
+        engine: this.engine,
+        cancelled: true,
+      };
+    }
     const displayName = (decoded.meta && decoded.meta.name) || fileName;
     this._pianoRaw = {
       bytes: decoded.mujpBytes,
@@ -812,43 +853,50 @@ export class MujicaPianoSynth {
       return this._pianoLoadPromise;
     }
     const name = options.name || "Salamander Grand Piano";
+    const gen = ++this._pianoLoadGen;
     this._pianoLoadUrl = url;
-    this._pianoLoadPromise = (async () => {
+    const promise = (async () => {
       this.pianoPack = { name, zones: 0, state: "downloading", meta: {} };
       let buf = null;
       const cacheStorage = typeof globalThis.caches !== "undefined" ? globalThis.caches : null;
+      let cache = null;
       if (cacheStorage && options.cache !== false) {
         try {
-          const cache = await cacheStorage.open(PIANO_PACK_CACHE_NAME);
+          cache = await cacheStorage.open(PIANO_PACK_CACHE_NAME);
           const cached = await cache.match(url);
           if (cached && cached.ok) {
             buf = await cached.arrayBuffer();
-          } else {
-            const resp = await fetch(url);
-            if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
-            const clone = resp.clone();
-            buf = await resp.arrayBuffer();
-            cache.put(url, clone).catch(() => {});
           }
         } catch {
+          cache = null;
           buf = null;
         }
       }
       if (!buf) {
         const resp = await fetch(url);
         if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
+        const clone = cache ? resp.clone() : null;
         buf = await resp.arrayBuffer();
+        if (cache && clone) cache.put(url, clone).catch(() => {});
       }
-      return await this.loadPianoPack(buf, name, options);
+      if (gen !== this._pianoLoadGen) {
+        return { name, zones: 0, sampleRate: 0, pcmBytes: 0, engine: this.engine, cancelled: true };
+      }
+      return await this.loadPianoPack(buf, name, { ...options, _gen: gen });
     })().catch((err) => {
-      this._pianoLoadPromise = null;
-      this.pianoPack = { name, zones: 0, state: "error", meta: {}, error: String(err?.message || err) };
+      if (gen === this._pianoLoadGen) {
+        this._pianoLoadPromise = null;
+        this._pianoLoadUrl = null;
+        this.pianoPack = { name, zones: 0, state: "error", meta: {}, error: String(err?.message || err) };
+      }
       throw err;
     });
-    return this._pianoLoadPromise;
+    this._pianoLoadPromise = promise;
+    return promise;
   }
 
   clearPianoPack() {
+    this._pianoLoadGen += 1;
     this._pianoRaw = null;
     this._pianoSent = false;
     this._pianoLoadPromise = null;
