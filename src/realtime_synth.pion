@@ -1464,7 +1464,9 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
             let tl_len = (tl_end - tl_start).to_double()
             let tl_xfade_i = if tl_mode == 2 {
               let third = (tl_end - tl_start) / 3
-              if third < 1536 { third } else { 1536 }
+              let sr_cap = pbank.sample_rate / 4
+              let c1 = if third < 1536 { third } else { 1536 }
+              if c1 < sr_cap { c1 } else { sr_cap }
             } else {
               0
             }
@@ -1558,7 +1560,7 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
                   let alpha = rt_clamp((pos - tl_xfade_start) / tl_xfade_f, 0.0, 1.0)
                   let w_pos = pos - tl_len
                   let w_idx = w_pos.floor().to_int()
-                  if w_idx >= tl_start && w_idx < s_end - 1 {
+                  if w_idx >= 0 && w_idx < s_end - 1 {
                     let w_frac = w_pos - w_idx.to_double()
                     let wbo0 = pcm_base + w_idx * 4
                     let wl0_i = data[wbo0].to_int() | (data[wbo0 + 1].to_int() << 8)
@@ -1635,7 +1637,7 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
                   let alpha = rt_clamp((pos - tl_xfade_start) / tl_xfade_f, 0.0, 1.0)
                   let w_pos = pos - tl_len
                   let w_idx = w_pos.floor().to_int()
-                  if w_idx >= tl_start && w_idx < s_end - 1 {
+                  if w_idx >= 0 && w_idx < s_end - 1 {
                     let w_frac = w_pos - w_idx.to_double()
                     let wbo0 = pcm_base + w_idx * 2
                     let ws0_i = data[wbo0].to_int() | (data[wbo0 + 1].to_int() << 8)

@@ -690,7 +690,7 @@ test "piano bank trims leading silence and aligns onset" {
   push_u16_le(buf, 1)
   push_u32_le(buf, sr)
   push_u32_le(buf, 1)
-  // Zone entry (18 bytes): root=60, key=0..127, vel=1..127, flags=0, gain_cb=0, start=0, count=total, rel=0
+  // Zone entry (20 bytes): root=60, key=0..127, vel=1..127, flags=0, gain_cb=0, start=0, count=total, rel=0, res=0
   buf.write_byte((60).to_byte())
   buf.write_byte((0).to_byte())
   buf.write_byte((127).to_byte())
@@ -700,6 +700,7 @@ test "piano bank trims leading silence and aligns onset" {
   push_u16_le(buf, 0)
   push_u32_le(buf, 0)
   push_u32_le(buf, total_frames)
+  push_u16_le(buf, 0)
   push_u16_le(buf, 0)
   let mut i = 0
   while i < total_frames {
@@ -766,6 +767,67 @@ test "sustain pedal mechanics triggers subtle damper lift/drop sound with hyster
   s2.control_change(1, 64, 127)
   let _ = s2.render(128)
   debug_assert(s2.peak_level() == 0.0, "non-piano channel CC64 does not emit piano pedal mechanics")
+}
+
+test "sustain tail loop crossfades smoothly past raw sample length without discontinuity" {
+  // Build a 1.25 s mono MUJP zone at 8 kHz (10000 frames) containing a steady C4 sine wave
+  let sr = 8000
+  let total_frames = 10000
+  let buf = StringBuilder::new()
+  write_ascii(buf, "MUJP")
+  push_u16_le(buf, 1)
+  push_u16_le(buf, 1)
+  push_u32_le(buf, sr)
+  push_u32_le(buf, 1)
+  // 20-byte zone entry
+  buf.write_byte((60).to_byte())
+  buf.write_byte((0).to_byte())
+  buf.write_byte((127).to_byte())
+  buf.write_byte((1).to_byte())
+  buf.write_byte((127).to_byte())
+  buf.write_byte((0).to_byte())
+  push_u16_le(buf, 0)
+  push_u32_le(buf, 0)
+  push_u32_le(buf, total_frames)
+  push_u16_le(buf, 0)
+  push_u16_le(buf, 0)
+  let mut i = 0
+  while i < total_frames {
+    let t = i.to_double() / sr.to_double()
+    let sample = ((2.0 * 3.141592653589793 * 261.625565 * t).sin() * 14000.0).round().to_int()
+    push_u16_le(buf, sample & 0xFFFF)
+    i += 1
+  }
+  let s = RealtimeSynth::new(16000.0)
+  debug_assert(s.load_piano_bank(buf.to_bytes()) == 1, "1.25s MUJP bank loads cleanly")
+  s.note_on(0, 60, 100)
+  // Render 1.8 s (225 blocks * 128 @ 16 kHz = 28800 samples), well past the 1.25 s raw sample length
+  let mut b = 0
+  let mut tail_peak = 0.0
+  let mut max_step = 0.0
+  let mut prev_l = 0.0
+  while b < 225 {
+    let n = s.render(128)
+    // Check sample-to-sample continuity after entering the tail loop (t > 1.0 s => b >= 125)
+    if b >= 125 {
+      let mut j = 0
+      while j < n {
+        let cur_l = s.out_l[j]
+        let diff = (cur_l - prev_l).abs()
+        if b > 125 && diff > max_step { max_step = diff }
+        prev_l = cur_l
+        j += 1
+      }
+      if b >= 200 {
+        let p = s.peak_level()
+        if p > tail_peak { tail_peak = p }
+      }
+    }
+    b += 1
+  }
+  debug_assert(s.active_voices() == 1, "held piano voice continues sustaining via tail loop beyond raw sample length")
+  debug_assert(tail_peak > 0.005, "sustain tail still has audible energy at 1.8 s")
+  debug_assert(max_step < 0.15, "tail loop crossfade has no hard click/discontinuity")
 }
 
 
