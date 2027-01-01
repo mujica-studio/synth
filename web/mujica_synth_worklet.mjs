@@ -173,6 +173,11 @@ class MujicaPionSynthProcessor extends AudioWorkletProcessor {
       case "master":
         exp.synth_master_vol(msg.pct | 0);
         break;
+      case "pianoParam":
+        if (typeof exp.synth_piano_param === "function") {
+          exp.synth_piano_param(msg.id | 0, msg.val | 0);
+        }
+        break;
       case "click":
         exp.synth_click(msg.accent ? 1 : 0);
         break;

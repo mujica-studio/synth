@@ -79,6 +79,12 @@ export function parseAudioWire(line) {
   if (kind === "MASTER") {
     return { type: "MASTER", pct: parseInt(parts[1], 10) ?? 85 };
   }
+  if (kind === "PIANO") {
+    const paramId = parseInt(parts[1], 10);
+    const val = parseInt(parts[2], 10);
+    if (Number.isNaN(paramId) || Number.isNaN(val)) return null;
+    return { type: "PIANO", id: paramId, val };
+  }
   if (kind === "CLICK") {
     return { type: "CLICK", accent: parts[1] === "1" || parts[1] === "true" };
   }
@@ -388,6 +394,7 @@ export class MujicaPianoSynth {
       reverb: 32,
       sustain: false,
     }));
+    this._pianoParams = new Map();
     this.midiBridge = null;
     this.onStatus = null;
 
@@ -610,6 +617,11 @@ export class MujicaPianoSynth {
     if (this._pianoRaw && !this._pianoSent) {
       this._pushPianoToEngine(this._pianoRaw.bytes, this._pianoRaw.name);
     }
+    if (this._pianoParams && this._pianoParams.size > 0) {
+      for (const [id, val] of this._pianoParams.entries()) {
+        this._sendImmediate({ type: "pianoParam", id: id | 0, val: val | 0 });
+      }
+    }
     // 3. Flush queued note/control commands
     const q = this._queue;
     this._queue = [];
@@ -704,6 +716,11 @@ export class MujicaPianoSynth {
         break;
       case "master":
         exp.synth_master_vol(msg.pct | 0);
+        break;
+      case "pianoParam":
+        if (typeof exp.synth_piano_param === "function") {
+          exp.synth_piano_param(msg.id | 0, msg.val | 0);
+        }
         break;
       case "click":
         exp.synth_click(msg.accent ? 1 : 0);
@@ -1004,6 +1021,16 @@ export class MujicaPianoSynth {
     this._send({ type: "panic" });
   }
 
+  setPianoParam(id, val) {
+    const pid = id | 0;
+    const v = val | 0;
+    if (pid === 0) {
+      this._pianoParams.clear();
+    }
+    this._pianoParams.set(pid, v);
+    this._send({ type: "pianoParam", id: pid, val: v });
+  }
+
   handleLog(line) {
     if (typeof line !== "string") return false;
     if (line.startsWith(SETTINGS_SAVE_PREFIX)) {
@@ -1027,6 +1054,7 @@ export class MujicaPianoSynth {
     else if (cmd.type === "PROG") this.setProgram(cmd.channel, cmd.bank, cmd.program);
     else if (cmd.type === "VOL") this.setChannelVolume(cmd.channel, cmd.pct);
     else if (cmd.type === "MASTER") this.setMasterVolume(cmd.pct);
+    else if (cmd.type === "PIANO") this.setPianoParam(cmd.id, cmd.val);
     else if (cmd.type === "CLICK") this.metronomeClick(cmd.accent);
     else if (cmd.type === "PANIC") this.panic();
     return true;
