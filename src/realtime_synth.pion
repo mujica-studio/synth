@@ -665,7 +665,7 @@ fn RealtimeSynth::trigger_sf2_zone(
   v.age = self.age_counter
   v.held = true
   v.sustained = false
-  v.undamped = is_piano_ch && pitch >= 90
+  v.undamped = is_piano_ch && pitch >= 90 && !has_valid_loop
   v.pos = z.sample_start.to_double()
   v.step = rt_clamp(rate, 0.05, 16.0)
   v.sample_end = z.sample_end
@@ -1041,7 +1041,7 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
   v.age = self.age_counter
   v.held = true
   v.sustained = false
-  v.undamped = is_piano_gm && pitch >= 90
+  v.undamped = false
   v.pos2 = 0.0
   v.sample_end2 = 0
   v.xfade_w = 0.0
@@ -1191,8 +1191,8 @@ pub fn RealtimeSynth::note_off(self : RealtimeSynth, ch : Int, pitch : Int) -> U
       if v.undamped {
         // High-register concert grand strings (MIDI >= 90) have no dampers; let them ring naturally
         ()
-      } else if sv >= 0.72 {
-        // Full sustain pedal depressed: lift dampers completely
+      } else if (v.is_piano && sv >= 0.72) || (!v.is_piano && c.sustain) {
+        // Full sustain pedal depressed: lift dampers completely (standard MIDI >= 64 for non-piano)
         v.sustained = true
       } else if v.is_piano && sv >= 0.22 {
         // Half-pedal zone: dampers lightly brush the strings for extended singing decay
@@ -1248,17 +1248,20 @@ pub fn RealtimeSynth::control_change(self : RealtimeSynth, ch : Int, cc : Int, v
         let v = self.voices[i]
         if v.active && v.channel == ch && !v.held && !v.undamped {
           if v.sustained {
-            // Transitioning out of full sustain -> half-pedal or full damper release
-            v.sustained = false
-            v.rel_mul = if v.is_piano {
-              half_pedal_rel_mul(v.base_rel_mul, new_sv)
-            } else {
-              v.base_rel_mul
-            }
-            v.env_stage = 5
-            if v.is_piano && new_sv < 0.22 && v.env > damped_energy {
-              damped_energy = v.env
-              damped_pitch = v.pitch
+            // Transitioning out of full sustain -> half-pedal or full damper release.
+            // Non-piano channels preserve standard MIDI sustain threshold (CC 64 >= 64).
+            if v.is_piano || !c.sustain {
+              v.sustained = false
+              v.rel_mul = if v.is_piano {
+                half_pedal_rel_mul(v.base_rel_mul, new_sv)
+              } else {
+                v.base_rel_mul
+              }
+              v.env_stage = 5
+              if v.is_piano && new_sv < 0.22 && v.env > damped_energy {
+                damped_energy = v.env
+                damped_pitch = v.pitch
+              }
             }
           } else if v.env_stage == 5 && v.is_piano {
             // Dynamically track half-pedal movement on already-releasing piano strings
@@ -1277,7 +1280,7 @@ pub fn RealtimeSynth::control_change(self : RealtimeSynth, ch : Int, cc : Int, v
         let v = self.voices[i]
         if v.active && v.channel == ch && v.is_piano && !v.held && !v.undamped && v.env_stage == 5 && v.env > 0.04 {
           v.sustained = true
-          v.env_stage = 4
+          v.env_stage = if v.source_kind == 2 || v.env <= v.sus_level { 4 } else { 3 }
           v.rel_mul = v.base_rel_mul
         }
         i += 1
@@ -1304,6 +1307,8 @@ pub fn RealtimeSynth::control_change(self : RealtimeSynth, ch : Int, cc : Int, v
           v.sustained = false
           v.rel_mul = v.base_rel_mul
           v.env_stage = 5
+        } else if v.active && v.channel == ch && v.is_piano && !v.held && !v.undamped && v.env_stage == 5 {
+          v.rel_mul = v.base_rel_mul
         }
         i += 1
       }
@@ -1541,6 +1546,9 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
                     let sec_r = r20 + frac2 * (r21 - r20)
                     raw_l = raw_l * w1 + sec_l * xfade_w
                     raw_r = raw_r * w1 + sec_r * xfade_w
+                  } else {
+                    raw_l = raw_l * w1
+                    raw_r = raw_r * w1
                   }
                 }
 
@@ -1578,6 +1586,8 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
                     let s21 = (if r21 >= 32768 { r21 - 65536 } else { r21 }).to_double() * i16_scale
                     let sec_s = s20 + frac2 * (s21 - s20)
                     raw_s = raw_s * w1 + sec_s * xfade_w
+                  } else {
+                    raw_s = raw_s * w1
                   }
                 }
 

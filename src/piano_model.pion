@@ -298,8 +298,7 @@ pub fn SympatheticResonator::process_block(
   }
   let symp_gain = 0.022 * (0.28 * (if any_held { 1.0 } else { 0.0 }) + 0.85 * ped)
   if symp_gain < 0.0005 && !has_piano_input {
-    self.tail_samples -= frames
-    if self.tail_samples < 0 { self.tail_samples = 0 }
+    self.clear()
     return
   }
 

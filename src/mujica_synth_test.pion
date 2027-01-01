@@ -620,3 +620,56 @@ test "RealtimeSynth continuous CC64 half-pedaling stretches piano release tail" 
   debug_assert(p_full >= p_half, "full sustain (CC64=127) sustains at least as long as half-pedal")
 }
 
+test "high-register GM/SF2 pianos release cleanly and non-piano CC64>=64 sustains" {
+  // 1. GM fallback piano at MIDI >= 90 must terminate cleanly after note_off (not stuck infinite)
+  let gm = RealtimeSynth::new(48000.0)
+  gm.note_on(0, 96, 100)
+  let _ = gm.render(128)
+  gm.note_off(0, 96)
+  let mut b = 0
+  while b < 250 {
+    let _ = gm.render(128)
+    b += 1
+  }
+  debug_assert(gm.active_voices() == 0, "GM fallback MIDI>=90 releases cleanly after note_off")
+
+  // 2. Looped SF2 piano at MIDI >= 90 must also terminate cleanly after note_off
+  let sf2 = RealtimeSynth::new(48000.0)
+  let _ = sf2.load_sf2(build_mini_sf2())
+  sf2.note_on(0, 96, 100)
+  let _ = sf2.render(128)
+  sf2.note_off(0, 96)
+  b = 0
+  while b < 250 {
+    let _ = sf2.render(128)
+    b += 1
+  }
+  debug_assert(sf2.active_voices() == 0, "looped SF2 piano MIDI>=90 releases cleanly after note_off")
+
+  // 3. Non-piano channel (e.g. Program 48 Strings) honors standard MIDI CC64 = 64..91 sustain ON
+  let non_piano = RealtimeSynth::new(48000.0)
+  non_piano.program_change(1, 0, 48)
+  non_piano.control_change(1, 64, 72)
+  non_piano.note_on(1, 60, 100)
+  let _ = non_piano.render(128)
+  non_piano.note_off(1, 60)
+  b = 0
+  while b < 120 {
+    let _ = non_piano.render(128)
+    b += 1
+  }
+  debug_assert(non_piano.active_voices() == 1, "non-piano sustains at CC64=72 after note_off")
+  // Lowering CC64 from 127 to 80 must keep non-piano sustained; lowering below 64 releases it
+  non_piano.control_change(1, 64, 127)
+  non_piano.control_change(1, 64, 80)
+  let _ = non_piano.render(128)
+  debug_assert(non_piano.active_voices() == 1, "non-piano stays sustained when lowering CC64 to 80")
+  non_piano.control_change(1, 64, 0)
+  b = 0
+  while b < 400 {
+    let _ = non_piano.render(128)
+    b += 1
+  }
+  debug_assert(non_piano.active_voices() == 0, "non-piano releases cleanly when CC64 drops below 64")
+}
+
