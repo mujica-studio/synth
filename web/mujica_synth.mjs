@@ -133,7 +133,7 @@ export const PIANO_PACK_CACHE_NAME = "mujica-soundpacks-v1";
 /**
  * Parse a compressed `MPK1` multi-velocity piano pack container.
  * Layout:
- *   Header (16B): "MPK1", u16 version (=1), u16 zoneCount, u32 targetSampleRate, u16 flags, u16 metaJsonLen
+ *   Header (20B): "MPK1", u16 version (=1), u16 zoneCount, u32 targetSampleRate, u32 flags, u32 metaJsonLen
  *   Meta JSON (metaJsonLen bytes, UTF-8)
  *   Zone Directory (zoneCount * 16B):
  *     u8 rootPitch, u8 keyLo, u8 keyHi, u8 velLo, u8 velHi, u8 channels, i16 gainCb, u32 offset, u32 len
@@ -141,7 +141,7 @@ export const PIANO_PACK_CACHE_NAME = "mujica-soundpacks-v1";
  */
 export function parseMpk1(arrayBuffer) {
   const bytes = arrayBuffer instanceof Uint8Array ? arrayBuffer : new Uint8Array(arrayBuffer);
-  if (bytes.length < 32) {
+  if (bytes.length < 36) {
     throw new Error("Invalid MPK1 piano pack: file too short");
   }
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -155,15 +155,15 @@ export function parseMpk1(arrayBuffer) {
   }
   const zoneCount = dv.getUint16(6, true);
   const sampleRate = dv.getUint32(8, true);
-  const flags = dv.getUint16(12, true);
-  const metaLen = dv.getUint16(14, true);
+  const flags = dv.getUint32(12, true);
+  const metaLen = dv.getUint32(16, true);
   if (zoneCount <= 0 || zoneCount > 4096) {
     throw new Error(`Invalid MPK1 zone count: ${zoneCount}`);
   }
   if (sampleRate < 8000 || sampleRate > 192000) {
     throw new Error(`Invalid MPK1 sample rate: ${sampleRate}`);
   }
-  const dirOff = 16 + metaLen;
+  const dirOff = 20 + metaLen;
   const payloadBase = dirOff + zoneCount * 16;
   if (payloadBase > bytes.length) {
     throw new Error("Invalid MPK1 piano pack: truncated directory");
@@ -171,7 +171,7 @@ export function parseMpk1(arrayBuffer) {
   let meta = {};
   if (metaLen > 0) {
     try {
-      const metaText = new TextDecoder("utf-8").decode(bytes.subarray(16, 16 + metaLen));
+      const metaText = new TextDecoder("utf-8").decode(bytes.subarray(20, 20 + metaLen));
       meta = JSON.parse(metaText);
     } catch {
       meta = {};

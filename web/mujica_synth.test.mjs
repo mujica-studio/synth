@@ -112,18 +112,18 @@ function buildSyntheticMpk1(zones) {
   const metaBytes = new TextEncoder().encode(JSON.stringify({ name: "Test Grand", license: "CC-BY-3.0" }));
   let payloadTotal = 0;
   for (const z of zones) payloadTotal += z.payload.length;
-  const totalSize = 16 + metaBytes.length + zones.length * 16 + payloadTotal;
+  const totalSize = 20 + metaBytes.length + zones.length * 16 + payloadTotal;
   const out = new Uint8Array(totalSize);
   const dv = new DataView(out.buffer);
   out.set([77, 80, 75, 49], 0); // "MPK1"
   dv.setUint16(4, 1, true);
   dv.setUint16(6, zones.length, true);
   dv.setUint32(8, 32000, true);
-  dv.setUint16(12, 3, true);
-  dv.setUint16(14, metaBytes.length, true);
-  out.set(metaBytes, 16);
+  dv.setUint32(12, 3, true);
+  dv.setUint32(16, metaBytes.length, true);
+  out.set(metaBytes, 20);
 
-  const dirOff = 16 + metaBytes.length;
+  const dirOff = 20 + metaBytes.length;
   const payloadBase = dirOff + zones.length * 16;
   let relOff = 0;
   for (let i = 0; i < zones.length; i++) {
