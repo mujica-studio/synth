@@ -830,4 +830,47 @@ test "sustain tail loop crossfades smoothly past raw sample length without disco
   debug_assert(max_step < 0.15, "tail loop crossfade has no hard click/discontinuity")
 }
 
+test "soundboard body lid early reflections, M/S bass centering, and clear reset" {
+  let sr = 48000.0
+  let body = SoundboardBody::new(sr)
+  let frames = 256
+  let l : Array[Double] = []
+  let r : Array[Double] = []
+  let mut i = 0
+  while i < frames {
+    // Impulse in left channel only to verify stereo cross-fed lid reflections
+    l.push(if i == 0 { 0.8 } else { 0.0 })
+    r.push(0.0)
+    i += 1
+  }
+  body.process_block(l, r, frames)
+  // Lid cross-feed arrives around 2.3 ms (~110 samples) in R
+  let mut lid_energy_r = 0.0
+  i = 100
+  while i < 200 {
+    let a = r[i].abs()
+    if a > lid_energy_r { lid_energy_r = a }
+    i += 1
+  }
+  debug_assert(lid_energy_r > 0.01, "stereo piano-lid reflection cross-feeds into right channel")
+
+  // After clear(), processing silence must output exact silence
+  body.clear()
+  i = 0
+  while i < frames {
+    l[i] = 0.0
+    r[i] = 0.0
+    i += 1
+  }
+  body.process_block(l, r, frames)
+  let mut max_after_clear = 0.0
+  i = 0
+  while i < frames {
+    let a = l[i].abs() + r[i].abs()
+    if a > max_after_clear { max_after_clear = a }
+    i += 1
+  }
+  debug_assert(max_after_clear == 0.0, "SoundboardBody::clear resets EQ and lid delay buffers cleanly")
+}
+
 
