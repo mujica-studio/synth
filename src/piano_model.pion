@@ -351,6 +351,7 @@ pub fn SympatheticResonator::process_block(
 /// Lightweight real-time mechanical piano noise generator:
 ///   - Subtle wooden hammer felt thump on note-on (12..22ms low-passed pulse)
 ///   - Subtle felt damper brush on key-off (22..32ms band-limited noise proportional to residual energy)
+///   - Realistic sustain pedal damper-rail thump + felt-lift/drop breath on CC64 with hysteresis & cooldown
 pub struct PianoMechanics {
   sample_rate : Double
   mut rng : Int
@@ -368,6 +369,24 @@ pub struct PianoMechanics {
   mut off_hp : Double
   mut off_gain_l : Double
   mut off_gain_r : Double
+  // Sustain pedal damper-rail thump + felt-lift/drop breath
+  mut ped_is_down : Bool
+  mut ped_cooldown : Int
+  mut ped_env : Double
+  mut ped_atk : Double
+  mut ped_atk_inc : Double
+  mut ped_mul : Double
+  mut ped_body_lp : Double
+  mut ped_body_lp2 : Double
+  mut ped_body_alpha : Double
+  mut ped_air_lp : Double
+  mut ped_air_hp : Double
+  mut ped_air_lp_alpha : Double
+  mut ped_air_hp_alpha : Double
+  mut ped_body_gain : Double
+  mut ped_air_gain : Double
+  mut ped_pan_l : Double
+  mut ped_pan_r : Double
 }
 
 pub fn PianoMechanics::new(sr : Double) -> PianoMechanics {
@@ -386,6 +405,23 @@ pub fn PianoMechanics::new(sr : Double) -> PianoMechanics {
     off_hp: 0.0,
     off_gain_l: 0.0,
     off_gain_r: 0.0,
+    ped_is_down: false,
+    ped_cooldown: 0,
+    ped_env: 0.0,
+    ped_atk: 0.0,
+    ped_atk_inc: 0.01,
+    ped_mul: 0.995,
+    ped_body_lp: 0.0,
+    ped_body_lp2: 0.0,
+    ped_body_alpha: 0.02,
+    ped_air_lp: 0.0,
+    ped_air_hp: 0.0,
+    ped_air_lp_alpha: 0.08,
+    ped_air_hp_alpha: 0.02,
+    ped_body_gain: 0.0,
+    ped_air_gain: 0.0,
+    ped_pan_l: 0.707,
+    ped_pan_r: 0.707,
   }
 }
 
@@ -395,10 +431,79 @@ pub fn PianoMechanics::clear(self : PianoMechanics) -> Unit {
   self.off_env = 0.0
   self.off_lp = 0.0
   self.off_hp = 0.0
+  self.ped_is_down = false
+  self.ped_cooldown = 0
+  self.ped_env = 0.0
+  self.ped_atk = 0.0
+  self.ped_body_lp = 0.0
+  self.ped_body_lp2 = 0.0
+  self.ped_air_lp = 0.0
+  self.ped_air_hp = 0.0
 }
 
 pub fn PianoMechanics::is_active(self : PianoMechanics) -> Bool {
-  self.ham_env >= 0.0005 || self.off_env >= 0.0005
+  self.ham_env >= 0.0005 || self.off_env >= 0.0005 || self.ped_env >= 0.0005
+}
+
+pub fn PianoMechanics::tick_cooldown(self : PianoMechanics, frames : Int) -> Unit {
+  if self.ped_cooldown > 0 {
+    self.ped_cooldown -= frames
+    if self.ped_cooldown < 0 {
+      self.ped_cooldown = 0
+    }
+  }
+}
+
+/// Trigger realistic sustain pedal mechanics:
+///   - `down = true`: damper rail lifts off all strings (warm ~70 Hz wooden thump + soft felt-lift breath)
+///   - `down = false`: felt dampers settle back onto strings (tighter ~100 Hz rail settle + soft felt drop)
+pub fn PianoMechanics::trigger_pedal(
+  self : PianoMechanics,
+  down : Bool,
+  intensity : Double,
+) -> Unit {
+  let inten = pm_clamp(intensity, 0.25, 1.0)
+  let sr = self.sample_rate
+  let atk_s = if down { 0.014 } else { 0.007 }
+  let dec_s = if down { 0.115 } else { 0.070 }
+  let atk_samples = if atk_s * sr < 16.0 { 16.0 } else { atk_s * sr }
+  let dec_samples = if dec_s * sr < 64.0 { 64.0 } else { dec_s * sr }
+  self.ped_env = 1.0
+  self.ped_atk = 0.0
+  self.ped_atk_inc = 1.0 / atk_samples
+  self.ped_mul = (-6.907755278982137 / dec_samples).exp()
+  let body_fc = if down { 72.0 } else { 102.0 }
+  let air_hi_fc = if down { 620.0 } else { 880.0 }
+  let air_lo_fc = if down { 150.0 } else { 210.0 }
+  self.ped_body_alpha = pm_clamp(1.0 - (-pm_two_pi * body_fc / sr).exp(), 0.002, 0.25)
+  self.ped_air_lp_alpha = pm_clamp(1.0 - (-pm_two_pi * air_hi_fc / sr).exp(), 0.005, 0.35)
+  self.ped_air_hp_alpha = pm_clamp(1.0 - (-pm_two_pi * air_lo_fc / sr).exp(), 0.002, 0.20)
+  // Balanced, intimate concert-grand pedal sound: clearly audible in quiet passages without muddying ff chords
+  self.ped_body_gain = (if down { 0.19 } else { 0.13 }) * inten
+  self.ped_air_gain = (if down { 0.024 } else { 0.018 }) * inten
+  // Subtle natural stereo width (damper rail sits slightly left-of-center under player perspective)
+  self.ped_pan_l = if down { 0.74 } else { 0.68 }
+  self.ped_pan_r = if down { 0.67 } else { 0.73 }
+}
+
+/// Handle continuous CC64 sustain value with hysteresis ([0.22..0.45]) and 110 ms debounce
+/// so continuous half-pedal MIDI curves trigger cleanly once per physical press/release.
+pub fn PianoMechanics::on_pedal_cc(self : PianoMechanics, new_sv : Double) -> Unit {
+  let cd_samples = (0.11 * self.sample_rate).round().to_int()
+  if !self.ped_is_down && new_sv >= 0.45 {
+    self.ped_is_down = true
+    if self.ped_cooldown <= 0 {
+      let inten = pm_clamp((new_sv - 0.20) / 0.80, 0.45, 1.0)
+      self.trigger_pedal(true, inten)
+      self.ped_cooldown = cd_samples
+    }
+  } else if self.ped_is_down && new_sv <= 0.22 {
+    self.ped_is_down = false
+    if self.ped_cooldown <= 0 {
+      self.trigger_pedal(false, 0.78)
+      self.ped_cooldown = cd_samples
+    }
+  }
 }
 
 pub fn PianoMechanics::trigger_hammer(
@@ -446,7 +551,7 @@ pub fn PianoMechanics::process_block(
   out_r : Array[Double],
   frames : Int,
 ) -> Unit {
-  if self.ham_env < 0.0005 && self.off_env < 0.0005 {
+  if self.ham_env < 0.0005 && self.off_env < 0.0005 && self.ped_env < 0.0005 {
     return
   }
   let mut rng = self.rng
@@ -463,6 +568,22 @@ pub fn PianoMechanics::process_block(
   let mut off_hp = self.off_hp
   let ogl = self.off_gain_l
   let ogr = self.off_gain_r
+
+  let mut ped_env = self.ped_env
+  let mut ped_atk = self.ped_atk
+  let ped_atk_inc = self.ped_atk_inc
+  let ped_mul = self.ped_mul
+  let mut ped_body_lp = self.ped_body_lp
+  let mut ped_body_lp2 = self.ped_body_lp2
+  let ped_body_alpha = self.ped_body_alpha
+  let mut ped_air_lp = self.ped_air_lp
+  let mut ped_air_hp = self.ped_air_hp
+  let ped_air_lp_alpha = self.ped_air_lp_alpha
+  let ped_air_hp_alpha = self.ped_air_hp_alpha
+  let pbg = self.ped_body_gain
+  let pag = self.ped_air_gain
+  let ppl = self.ped_pan_l
+  let ppr = self.ped_pan_r
 
   let mut f = 0
   while f < frames {
@@ -486,6 +607,23 @@ pub fn PianoMechanics::process_block(
       out_r[f] = out_r[f] + d * ogr
       off_env = off_env * off_mul
     }
+
+    if ped_env >= 0.0005 {
+      if ped_atk < 1.0 {
+        ped_atk = ped_atk + ped_atk_inc
+        if ped_atk > 1.0 { ped_atk = 1.0 }
+      }
+      // 2-pole warm wooden damper-rail thump + band-passed felt-lift/drop breath
+      ped_body_lp = ped_body_lp + ped_body_alpha * (nz - ped_body_lp)
+      ped_body_lp2 = ped_body_lp2 + ped_body_alpha * (ped_body_lp - ped_body_lp2)
+      ped_air_lp = ped_air_lp + ped_air_lp_alpha * (nz - ped_air_lp)
+      ped_air_hp = ped_air_hp + ped_air_hp_alpha * (ped_air_lp - ped_air_hp)
+      let p_env = ped_env * ped_atk
+      let p_sig = (ped_body_lp2 * pbg + (ped_air_lp - ped_air_hp) * pag) * p_env
+      out_l[f] = out_l[f] + p_sig * ppl
+      out_r[f] = out_r[f] + p_sig * ppr
+      ped_env = ped_env * ped_mul
+    }
     f += 1
   }
 
@@ -495,4 +633,10 @@ pub fn PianoMechanics::process_block(
   self.off_env = if off_env < 0.0005 { 0.0 } else { off_env }
   self.off_lp = off_lp
   self.off_hp = off_hp
+  self.ped_env = if ped_env < 0.0005 { 0.0 } else { ped_env }
+  self.ped_atk = ped_atk
+  self.ped_body_lp = ped_body_lp
+  self.ped_body_lp2 = ped_body_lp2
+  self.ped_air_lp = ped_air_lp
+  self.ped_air_hp = ped_air_hp
 }

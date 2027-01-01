@@ -747,4 +747,25 @@ test "railsback stretch tuning and FDN reverb sustain smoothly" {
   debug_assert(s.peak_level() == 0.0, "all_notes_off clears all FDN reverb lines cleanly")
 }
 
+test "sustain pedal mechanics triggers subtle damper lift/drop sound with hysteresis" {
+  let s = RealtimeSynth::new(48000.0)
+  // Pressing sustain pedal on piano channel before any notes produces subtle damper-rail lift sound
+  s.control_change(0, 64, 127)
+  let mut ped_peak = 0.0
+  let mut b = 0
+  while b < 16 {
+    let _ = s.render(128)
+    let p = s.peak_level()
+    if p > ped_peak { ped_peak = p }
+    b += 1
+  }
+  debug_assert(ped_peak > 0.0004 && ped_peak < 0.08, "pedal-down mechanical sound is audible yet subtle")
+  // Non-piano channel (Strings program 48) must NOT trigger piano pedal thump
+  let s2 = RealtimeSynth::new(48000.0)
+  s2.program_change(1, 0, 48)
+  s2.control_change(1, 64, 127)
+  let _ = s2.render(128)
+  debug_assert(s2.peak_level() == 0.0, "non-piano channel CC64 does not emit piano pedal mechanics")
+}
+
 

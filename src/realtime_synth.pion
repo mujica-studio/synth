@@ -1238,6 +1238,9 @@ pub fn RealtimeSynth::control_change(self : RealtimeSynth, ch : Int, cc : Int, v
     let prev_sv = c.sustain_val
     c.sustain_val = new_sv
     c.sustain = cc_val >= 64
+    if ch != 9 && c.program < 8 {
+      self.mechanics.on_pedal_cc(new_sv)
+    }
     self.refresh_channel_voices(ch)
     if new_sv < 0.72 {
       let mut damped_energy = 0.0
@@ -1960,6 +1963,7 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
   }
 
   // 2. Hybrid Piano Physical Modeling Bus (Mechanics + Sympathetic Strings + Spruce Soundboard)
+  self.mechanics.tick_cooldown(frames)
   let run_piano_bus = has_piano_voice ||
     self.sympathetic.tail_samples > 0 ||
     self.mechanics.is_active()
