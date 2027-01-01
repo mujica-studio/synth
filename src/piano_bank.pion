@@ -1,0 +1,199 @@
+// Pure-Pion multi-velocity stereo piano sample bank ("MUJP") binary parser.
+// Zero external dependencies; keeps the interleaved 16-bit LE PCM pool directly
+// inside the source Bytes for instant O(1) loading and compact WASM memory footprint.
+//
+// Binary Layout (all integers little-endian):
+//   Header (16 bytes):
+//     0..4   magic = "MUJP"
+//     4..6   u16 version (= 1)
+//     6..8   u16 zone_count (>= 1)
+//     8..12  u32 sample_rate (4000..192000)
+//     12..16 u32 channels (1 = mono Int16, 2 = interleaved stereo Int16)
+//   Zone Directory (zone_count * 20 bytes):
+//     +0  u8  root_pitch (0..127)
+//     +1  u8  key_lo (0..127)
+//     +2  u8  key_hi (0..127)
+//     +3  u8  vel_lo (0..127)
+//     +4  u8  vel_hi (0..127)
+//     +5  u8  flags (bit 0 = undamped / no damper on release)
+//     +6  i16 gain_cb (centibels offset; +10 = +1 dB, -10 = -1 dB)
+//     +8  u32 start_frame (frame index in PCM pool)
+//     +12 u32 frame_count (number of frames in this zone)
+//     +16 u16 release_ms (damper release time in ms; 0 = auto by pitch)
+//     +18 u16 reserved
+//   PCM Sample Pool (offset = 16 + zone_count * 20):
+//     channels * 2 bytes per frame, signed 16-bit little-endian PCM.
+
+pub struct PianoZone {
+  pub root_pitch : Int
+  pub key_lo : Int
+  pub key_hi : Int
+  pub vel_lo : Int
+  pub vel_hi : Int
+  pub undamped : Bool
+  pub gain_cb : Int
+  pub start_frame : Int
+  pub frame_count : Int
+  pub release_ms : Int
+}
+
+pub struct PianoBank {
+  pub data : Bytes
+  pub pcm_offset : Int
+  pub total_frames : Int
+  pub sample_rate : Int
+  pub channels : Int
+  pub zones : Array[PianoZone]
+}
+
+fn pb_u16(b : Bytes, off : Int) -> Int {
+  b[off].to_int() | (b[off + 1].to_int() << 8)
+}
+
+fn pb_i16(b : Bytes, off : Int) -> Int {
+  let u = pb_u16(b, off)
+  if u >= 32768 { u - 65536 } else { u }
+}
+
+fn pb_u32(b : Bytes, off : Int) -> Int {
+  b[off].to_int() |
+  (b[off + 1].to_int() << 8) |
+  (b[off + 2].to_int() << 16) |
+  (b[off + 3].to_int() << 24)
+}
+
+/// Parse a `MUJP` multi-velocity stereo piano PCM bank.
+/// Returns `None` if the header, zone count, or PCM bounds are invalid.
+pub fn parse_piano_bank(data : Bytes) -> Option[PianoBank] {
+  let n = data.length()
+  if n < 36 {
+    return None
+  }
+  // Magic "MUJP" = 77, 85, 74, 80
+  if data[0].to_int() != 77 ||
+     data[1].to_int() != 85 ||
+     data[2].to_int() != 74 ||
+     data[3].to_int() != 80 {
+    return None
+  }
+
+  let version = pb_u16(data, 4)
+  if version != 1 {
+    return None
+  }
+
+  let zone_count = pb_u16(data, 6)
+  let sample_rate = pb_u32(data, 8)
+  let channels = pb_u32(data, 12)
+  if zone_count <= 0 || zone_count > 4096 {
+    return None
+  }
+  if sample_rate < 4000 || sample_rate > 192000 {
+    return None
+  }
+  if channels != 1 && channels != 2 {
+    return None
+  }
+
+  let pcm_offset = 16 + zone_count * 20
+  let frame_bytes = channels * 2
+  if pcm_offset >= n || n - pcm_offset < frame_bytes * 2 {
+    return None
+  }
+  let total_frames = (n - pcm_offset) / frame_bytes
+
+  let zones : Array[PianoZone] = []
+  let mut i = 0
+  while i < zone_count {
+    let o = 16 + i * 20
+    let root = data[o].to_int() & 127
+    let mut klo = data[o + 1].to_int() & 127
+    let mut khi = data[o + 2].to_int() & 127
+    let mut vlo = data[o + 3].to_int() & 127
+    let mut vhi = data[o + 4].to_int() & 127
+    if khi < klo {
+      let tmp = klo
+      klo = khi
+      khi = tmp
+    }
+    if vhi < vlo {
+      let tmp = vlo
+      vlo = vhi
+      vhi = tmp
+    }
+    let flags = data[o + 5].to_int()
+    let gain_cb = pb_i16(data, o + 6)
+    let start_frame = pb_u32(data, o + 8)
+    let frame_count = pb_u32(data, o + 12)
+    let release_ms = pb_u16(data, o + 16)
+
+    if start_frame >= 0 && frame_count >= 2 && start_frame + frame_count <= total_frames {
+      zones.push(PianoZone::{
+        root_pitch: root,
+        key_lo: klo,
+        key_hi: khi,
+        vel_lo: vlo,
+        vel_hi: vhi,
+        undamped: (flags & 1) != 0,
+        gain_cb,
+        start_frame,
+        frame_count,
+        release_ms,
+      })
+    }
+    i += 1
+  }
+
+  if zones.length() == 0 {
+    return None
+  }
+
+  Some(PianoBank::{
+    data,
+    pcm_offset,
+    total_frames,
+    sample_rate,
+    channels,
+    zones,
+  })
+}
+
+/// Find the best matching zone index for `(pitch, velocity)` in `bank`.
+/// Prefers exact `(key_lo..key_hi, vel_lo..vel_hi)` matches, then nearest pitch + velocity.
+pub fn piano_find_zone(bank : PianoBank, pitch : Int, velocity : Int) -> Int {
+  let n = bank.zones.length()
+  if n == 0 {
+    return -1
+  }
+  let mut i = 0
+  while i < n {
+    let z = bank.zones[i]
+    if pitch >= z.key_lo && pitch <= z.key_hi && velocity >= z.vel_lo && velocity <= z.vel_hi {
+      return i
+    }
+    i += 1
+  }
+
+  // Fallback: nearest root pitch, breaking ties by velocity range distance
+  let mut best_idx = 0
+  let mut best_score = 1000000000
+  i = 0
+  while i < n {
+    let z = bank.zones[i]
+    let pdist = (pitch - z.root_pitch).abs()
+    let vdist = if velocity < z.vel_lo {
+      z.vel_lo - velocity
+    } else if velocity > z.vel_hi {
+      velocity - z.vel_hi
+    } else {
+      0
+    }
+    let score = pdist * 256 + vdist
+    if score < best_score {
+      best_score = score
+      best_idx = i
+    }
+    i += 1
+  }
+  best_idx
+}

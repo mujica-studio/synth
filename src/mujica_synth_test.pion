@@ -339,3 +339,122 @@ test "RealtimeSynth CC 121 resets faded-out CC7/CC11/CC64 across demo switches" 
   let _ = synth.render(128)
   debug_assert(synth.peak_level() > 0.02, "channel renders audible audio after CC 121 reset")
 }
+
+/// Build a tiny valid multi-velocity stereo `MUJP` piano bank in memory for unit testing.
+fn build_mini_piano_bank() -> Bytes {
+  let frames_per_zone = 256
+  let zone_count = 2
+  let buf = StringBuilder::new()
+  // Header (16 bytes)
+  write_ascii(buf, "MUJP")
+  push_u16_le(buf, 1)            // version
+  push_u16_le(buf, zone_count)   // 2 velocity layers on C4..C7
+  push_u32_le(buf, 32000)        // sample_rate
+  push_u32_le(buf, 2)            // stereo (2 channels)
+
+  // Zone 0: soft layer (vel 1..63), root 60, keys 21..108, release 220ms
+  buf.write_byte((60).to_byte())
+  buf.write_byte((21).to_byte())
+  buf.write_byte((108).to_byte())
+  buf.write_byte((1).to_byte())
+  buf.write_byte((63).to_byte())
+  buf.write_byte((0).to_byte())  // flags
+  push_u16_le(buf, 0)            // gain_cb
+  push_u32_le(buf, 0)            // start_frame
+  push_u32_le(buf, frames_per_zone)
+  push_u16_le(buf, 220)          // release_ms
+  push_u16_le(buf, 0)            // reserved
+
+  // Zone 1: loud layer (vel 64..127), root 60, keys 21..108, release 220ms
+  buf.write_byte((60).to_byte())
+  buf.write_byte((21).to_byte())
+  buf.write_byte((108).to_byte())
+  buf.write_byte((64).to_byte())
+  buf.write_byte((127).to_byte())
+  buf.write_byte((0).to_byte())
+  push_u16_le(buf, 0)
+  push_u32_le(buf, frames_per_zone)
+  push_u32_le(buf, frames_per_zone)
+  push_u16_le(buf, 220)
+  push_u16_le(buf, 0)
+
+  // PCM Pool: Zone 0 = gentle stereo wave (L = +sin, R = +cos)
+  let mut i = 0
+  while i < frames_per_zone {
+    let ph = 6.283185307179586 * i.to_double() / 32.0
+    let sl = (ph.sin() * 9000.0).round().to_int()
+    let sr = (ph.cos() * 9000.0).round().to_int()
+    push_u16_le(buf, sl & 0xFFFF)
+    push_u16_le(buf, sr & 0xFFFF)
+    i += 1
+  }
+  // Zone 1 = louder stereo wave with asymmetric L/R image (L = +sin*24000, R = -sin*12000)
+  i = 0
+  while i < frames_per_zone {
+    let ph = 6.283185307179586 * i.to_double() / 16.0
+    let sl = (ph.sin() * 24000.0).round().to_int()
+    let sr = (-ph.sin() * 12000.0).round().to_int()
+    push_u16_le(buf, sl & 0xFFFF)
+    push_u16_le(buf, sr & 0xFFFF)
+    i += 1
+  }
+  buf.to_bytes()
+}
+
+test "parse_piano_bank and RealtimeSynth multi-velocity stereo piano dual-bank routing" {
+  let mujp = build_mini_piano_bank()
+  match parse_piano_bank(mujp) {
+    Some(bank) => {
+      debug_assert(bank.zones.length() == 2, "2 velocity zones parsed")
+      debug_assert(bank.channels == 2, "stereo channels")
+      debug_assert(bank.sample_rate == 32000, "sample rate 32000")
+      debug_assert(piano_find_zone(bank, 60, 40) == 0, "soft velocity selects zone 0")
+      debug_assert(piano_find_zone(bank, 60, 110) == 1, "loud velocity selects zone 1")
+      debug_assert(piano_find_zone(bank, 10, 100) == 1, "out-of-range pitch falls back cleanly")
+    }
+    None => debug_assert(false, "expected valid MUJP parse")
+  }
+
+  // Reject malformed data cleanly
+  let bad = StringBuilder::new()
+  write_ascii(bad, "NOPE123456789012345678901234567890123456")
+  match parse_piano_bank(bad.to_bytes()) {
+    Some(_) => debug_assert(false, "invalid magic should fail")
+    None => ()
+  }
+
+  let synth = RealtimeSynth::new(48000.0)
+  let sf2_bytes = build_mini_sf2()
+  debug_assert(synth.load_sf2(sf2_bytes) == 1, "base SF2 loaded")
+  debug_assert(synth.load_piano_bank(mujp) == 2, "piano bank loaded with 2 zones")
+  debug_assert(synth.piano_zone_count() == 2, "piano_zone_count reports 2")
+
+  // Channel 0 (Program 0 Acoustic Grand): loud note hits stereo Zone 1 with distinct L/R channels
+  synth.note_on(0, 60, 115)
+  let act = synth.render(128)
+  debug_assert(act == 1, "1 active piano voice")
+  debug_assert(synth.peak_level() > 0.05, "audible stereo piano output")
+  let mut max_diff = 0.0
+  let mut k = 0
+  while k < 128 {
+    let d = (synth.out_l[k] - synth.out_r[k]).abs()
+    if d > max_diff { max_diff = d }
+    k += 1
+  }
+  debug_assert(max_diff > 0.02, "true stereo L/R separation preserved")
+
+  // Undamped top register (MIDI >= 90): note_off does not abruptly cut the voice
+  synth.all_notes_off()
+  synth.note_on(0, 96, 100)
+  let _ = synth.render(32)
+  synth.note_off(0, 96)
+  let act_high = synth.render(32)
+  debug_assert(act_high == 1, "high register MIDI>=90 rings naturally after note_off")
+
+  // Clear piano bank -> seamlessly falls back to SF2 without crashing
+  synth.clear_piano_bank()
+  debug_assert(synth.piano_zone_count() == 0, "piano bank cleared")
+  synth.note_on(0, 69, 100)
+  let act_fb = synth.render(128)
+  debug_assert(act_fb == 1 && synth.peak_level() > 0.02, "fallback to SF2 works seamlessly")
+}
