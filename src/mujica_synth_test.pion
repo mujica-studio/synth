@@ -941,8 +941,8 @@ test "Pro GM Native Synth renders all 128 GM programs and Ch10 drums cleanly wit
     pi += 1
   }
 
-  // Verify Ch10 Drum Kit: Kick (36), Snare (38), Closed HH (42), Open HH (46), Crash (49), High Tom (50)
-  let drums : Array[Int] = [36, 38, 42, 46, 49, 50, 56]
+  // Verify Ch10 Drum Kit: GM2 low pitch (27), Kick (36), Snare (38), Closed HH (42), Open HH (46), Crash (49), High Tom (50), Cowbell (56), Open Triangle (81)
+  let drums : Array[Int] = [27, 36, 38, 42, 46, 49, 50, 56, 81]
   let mut di = 0
   while di < drums.length() {
     synth.all_notes_off()
@@ -962,6 +962,31 @@ test "Pro GM Native Synth renders all 128 GM programs and Ch10 drums cleanly wit
     debug_assert(peak > 0.002 && peak < 4.0, "Ch10 drum produces bounded audible audio")
     di += 1
   }
+
+  // Verify Open Triangle (81) across noise_env <= 0.001 (~380 ms) stays smooth with independent noise HPF
+  synth.all_notes_off()
+  synth.note_on(9, 81, 108)
+  let mut tri_b = 0
+  let mut tri_max_step = 0.0
+  let mut tri_prev = 0.0
+  while tri_b < 160 {
+    let n = synth.render(128)
+    if tri_b >= 110 {
+      let mut j = 0
+      while j < n {
+        let cur = synth.out_l[j]
+        debug_assert(!cur.is_nan(), "triangle tail has no NaN")
+        if tri_b > 110 {
+          let d = (cur - tri_prev).abs()
+          if d > tri_max_step { tri_max_step = d }
+        }
+        tri_prev = cur
+        j += 1
+      }
+    }
+    tri_b += 1
+  }
+  debug_assert(tri_max_step < 0.25, "Open Triangle transitions smoothly across noise_env cutoff")
 }
 
 

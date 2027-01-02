@@ -96,6 +96,7 @@ struct Voice {
   mut vib_depth : Double
   mut vib_delay : Int
   mut hpf_z : Double
+  mut hpf_nz_z : Double
   // 5-stage AHDSR envelope (0=idle, 1=atk, 2=hold, 3=dec, 4=sus, 5=rel)
   mut env_stage : Int
   mut env : Double
@@ -164,6 +165,7 @@ fn empty_voice() -> Voice {
     vib_depth: 0.0,
     vib_delay: 0,
     hpf_z: 0.0,
+    hpf_nz_z: 0.0,
     env_stage: 0,
     env: 0.0,
     atk_inc: 0.01,
@@ -1162,7 +1164,7 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
     } else {
       // Latin & Auxiliary Percussion (Tambourine, Cowbell, Congas, Bongos, Triangle, etc.)
       fm_index = if pitch == 54 || pitch == 80 || pitch == 81 { 2.0 } else { 0.0 }
-      freq = if pitch == 56 { 540.0 } else if pitch == 80 || pitch == 81 { 1580.0 } else { 210.0 + ((pitch - 36) % 24).to_double() * 26.0 }
+      freq = if pitch == 56 { 540.0 } else if pitch == 80 || pitch == 81 { 1580.0 } else { 210.0 + ((((pitch - 36) % 24) + 24) % 24).to_double() * 26.0 }
       pitch_mul = if pitch == 56 || pitch >= 80 { 1.0 } else { (-6.0 * self.inv_sr).exp() }
       dec_s = if pitch == 81 { 0.85 } else if pitch == 56 { 0.22 } else { 0.24 }
       rel_s = 0.14
@@ -1515,6 +1517,7 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
   v.vib_depth = vib_depth
   v.vib_delay = (vib_delay_s * self.sample_rate).to_int()
   v.hpf_z = 0.0
+  v.hpf_nz_z = 0.0
 
   v.env_stage = 1
   v.env = 0.0
@@ -2322,6 +2325,7 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
         let vib_depth = v.vib_depth
         let mut vib_delay = v.vib_delay
         let mut hpf_z = v.hpf_z
+        let mut hpf_nz_z = v.hpf_nz_z
         let atk_inc = v.atk_inc
         let dec_mul = v.dec_mul
         let sus_lvl = v.sus_level
@@ -2458,8 +2462,8 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
             rng = (rng * 1664525 + 1013904223) & 0x7FFFFFFF
             let nz_raw = (rng.to_double() / 1073741824.0) - 1.0
             let nz = if gm_mode == 4 && fm_index >= 0.5 {
-              let hp = nz_raw - hpf_z
-              hpf_z = hpf_z + 0.35 * (nz_raw - hpf_z)
+              let hp = nz_raw - hpf_nz_z
+              hpf_nz_z = hpf_nz_z + 0.35 * (nz_raw - hpf_nz_z)
               hp
             } else {
               nz_raw
@@ -2515,6 +2519,7 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
         v.vib_phase = vib_phase
         v.vib_delay = vib_delay
         v.hpf_z = hpf_z
+        v.hpf_nz_z = hpf_nz_z
         v.lpf_alpha = lpf_alpha
         v.env_stage = stage
         v.env = env
