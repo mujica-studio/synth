@@ -43,6 +43,7 @@ pub struct PianoBank {
   pub total_frames : Int
   pub sample_rate : Int
   pub channels : Int
+  pub bank_gain : Double
   pub zones : Array[PianoZone]
 }
 
@@ -83,10 +84,7 @@ fn trim_zone_onset(
   sample_rate : Int,
   start_frame : Int,
   frame_count : Int,
-) -> (Int, Int) {
-  if frame_count < 128 {
-    return (start_frame, frame_count)
-  }
+) -> (Int, Int, Int) {
   let max_scan = sample_rate / 5 // scan up to 200 ms
   let scan_len = if max_scan < frame_count { max_scan } else { frame_count }
   let mut peak = 0
@@ -98,8 +96,8 @@ fn trim_zone_onset(
     }
     i += 1
   }
-  if peak < 200 {
-    return (start_frame, frame_count)
+  if frame_count < 128 || peak < 200 {
+    return (start_frame, frame_count, peak)
   }
   let p_thresh = peak * 35 / 1000 // 3.5% of local attack peak (-29 dB)
   let thresh = if p_thresh > 130 { p_thresh } else { 130 }
@@ -116,9 +114,9 @@ fn trim_zone_onset(
   let pre_roll = if pre_roll_raw > 12 { pre_roll_raw } else { 12 }
   if onset > pre_roll && frame_count - (onset - pre_roll) >= 64 {
     let trim = onset - pre_roll
-    (start_frame + trim, frame_count - trim)
+    (start_frame + trim, frame_count - trim, peak)
   } else {
-    (start_frame, frame_count)
+    (start_frame, frame_count, peak)
   }
 }
 
@@ -163,6 +161,8 @@ pub fn parse_piano_bank(data : Bytes) -> Option[PianoBank] {
   let total_frames = (n - pcm_offset) / frame_bytes
 
   let zones : Array[PianoZone] = []
+  let mut max_ff_peak = 0
+  let mut max_any_peak = 0
   let mut i = 0
   while i < zone_count {
     let o = 16 + i * 20
@@ -188,7 +188,7 @@ pub fn parse_piano_bank(data : Bytes) -> Option[PianoBank] {
     let release_ms = pb_u16(data, o + 16)
 
     if start_frame >= 0 && frame_count >= 2 && start_frame <= total_frames && frame_count <= total_frames - start_frame {
-      let (aligned_start, aligned_count) = trim_zone_onset(
+      let (aligned_start, aligned_count, zone_peak) = trim_zone_onset(
         data,
         pcm_offset,
         channels,
@@ -196,6 +196,12 @@ pub fn parse_piano_bank(data : Bytes) -> Option[PianoBank] {
         start_frame,
         frame_count,
       )
+      if zone_peak > max_any_peak {
+        max_any_peak = zone_peak
+      }
+      if vhi >= 100 && zone_peak > max_ff_peak {
+        max_ff_peak = zone_peak
+      }
       zones.push(PianoZone::{
         root_pitch: root,
         key_lo: klo,
@@ -216,12 +222,24 @@ pub fn parse_piano_bank(data : Bytes) -> Option[PianoBank] {
     return None
   }
 
+  // Auto-calibrate headroom for concert-recorded banks (e.g. Piano in 162 peaks around -11 dBFS)
+  // while leaving hot studio banks (e.g. Salamander Grand around -1.5 dBFS) at unity.
+  let ref_peak_i = if max_ff_peak > 0 { max_ff_peak } else { max_any_peak }
+  let ref_peak = ref_peak_i.to_double() / 32768.0
+  let bank_gain = if ref_peak > 0.02 {
+    let g = 0.85 / ref_peak
+    if g < 1.0 { 1.0 } else if g > 3.0 { 3.0 } else { g }
+  } else {
+    1.0
+  }
+
   Some(PianoBank::{
     data,
     pcm_offset,
     total_frames,
     sample_rate,
     channels,
+    bank_gain,
     zones,
   })
 }
