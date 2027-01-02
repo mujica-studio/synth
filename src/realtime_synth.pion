@@ -858,10 +858,12 @@ fn RealtimeSynth::trigger_piano_zone(
   let tilt_scale = 1.0 - rt_clamp(xfade_w * 2.0, 0.0, 1.0)
   let intra_gain = 1.0 + (layer_pos - 0.5) * 0.22 * tilt_scale
   let dyn_eff = if c_prog == 2 { rt_clamp(self.piano_dynamics - 0.18, 0.10, 1.0) } else { self.piano_dynamics }
-  let dyn_floor = 0.26 - dyn_eff * 0.22
-  let dyn_exp = 0.95 + dyn_eff * 1.05
+  // Multi-layer piano samples already carry natural acoustic dynamics across pp..ff layers;
+  // keep the software velocity curve gentle to avoid double-attenuating real MIDI keyboards.
+  let dyn_floor = 0.44 - dyn_eff * 0.24
+  let dyn_exp = 0.72 + dyn_eff * 0.58
   let vel_curve = (dyn_floor + (1.0 - dyn_floor) * vel_norm.pow(dyn_exp)) * intra_gain
-  let base_gain = vel_curve * gain_trim * 1.18
+  let base_gain = vel_curve * gain_trim * bank.bank_gain * 1.25
 
   // Crisp velocity-dependent hammer strike attack (0.8 ms ff -> 3.0 ms pp)
   let atk_ms = 3.0 - 2.2 * vel_norm

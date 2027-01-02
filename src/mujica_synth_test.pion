@@ -989,5 +989,62 @@ test "Pro GM Native Synth renders all 128 GM programs and Ch10 drums cleanly wit
   debug_assert(tri_max_step < 0.25, "Open Triangle transitions smoothly across noise_env cutoff")
 }
 
+test "piano bank auto-calibrates quiet concert recordings and keeps MIDI velocity loudness healthy" {
+  // Build a quiet concert-headroom 2-layer MUJP bank (~-12 dBFS ff, ~-18 dBFS mp, matching Piano in 162)
+  let sr = 32000
+  let frames = 512
+  let buf = StringBuilder::new()
+  write_ascii(buf, "MUJP")
+  push_u16_le(buf, 1)
+  push_u16_le(buf, 2)
+  push_u32_le(buf, sr)
+  push_u32_le(buf, 1)
+  // Zone 0: vel 1..64 (mp)
+  buf.write_byte((60).to_byte()); buf.write_byte((0).to_byte()); buf.write_byte((127).to_byte())
+  buf.write_byte((1).to_byte()); buf.write_byte((64).to_byte()); buf.write_byte((0).to_byte())
+  push_u16_le(buf, 0); push_u32_le(buf, 0); push_u32_le(buf, frames); push_u16_le(buf, 0); push_u16_le(buf, 0)
+  // Zone 1: vel 65..127 (ff)
+  buf.write_byte((60).to_byte()); buf.write_byte((0).to_byte()); buf.write_byte((127).to_byte())
+  buf.write_byte((65).to_byte()); buf.write_byte((127).to_byte()); buf.write_byte((0).to_byte())
+  push_u16_le(buf, 0); push_u32_le(buf, frames); push_u32_le(buf, frames); push_u16_le(buf, 0); push_u16_le(buf, 0)
+  let mut i = 0
+  while i < frames {
+    let t = i.to_double() / sr.to_double()
+    let s = ((6.283185307179586 * 261.625565 * t).sin() * 4200.0).round().to_int() // ~-18 dBFS
+    push_u16_le(buf, s & 0xFFFF)
+    i += 1
+  }
+  i = 0
+  while i < frames {
+    let t = i.to_double() / sr.to_double()
+    let s = ((6.283185307179586 * 261.625565 * t).sin() * 8200.0).round().to_int() // ~-12 dBFS
+    push_u16_le(buf, s & 0xFFFF)
+    i += 1
+  }
+  let quiet_bytes = buf.to_bytes()
+  match parse_piano_bank(quiet_bytes) {
+    Some(bank) => debug_assert(bank.bank_gain > 2.5 && bank.bank_gain <= 3.0, "quiet concert bank receives automatic headroom boost")
+    None => debug_assert(false, "quiet MUJP bank should parse")
+  }
+
+  let s = RealtimeSynth::new(48000.0)
+  debug_assert(s.load_piano_bank(quiet_bytes) == 2, "quiet bank loaded")
+  s.note_on(0, 60, 20)
+  let _ = s.render(256)
+  let pk_pp = s.peak_level()
+  s.all_notes_off()
+  s.note_on(0, 60, 55)
+  let _ = s.render(256)
+  let pk_mp = s.peak_level()
+  s.all_notes_off()
+  s.note_on(0, 60, 120)
+  let _ = s.render(256)
+  let pk_ff = s.peak_level()
+  debug_assert(pk_mp >= 0.12 && pk_mp < 0.70, "normal MIDI keyboard velocity (vel=55) produces healthy audible output")
+  debug_assert(pk_pp < pk_mp && pk_mp < pk_ff, "velocity dynamics stay monotonic pp < mp < ff")
+  debug_assert(pk_ff <= 0.99, "fortissimo stays safely below clipping")
+}
+
+
 
 
