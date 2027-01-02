@@ -88,6 +88,14 @@ struct Voice {
   mut noise_env : Double
   mut noise_mul : Double
   mut pitch_mul : Double
+  // Pro GM native synth parameters (0=additive, 1=2-op FM, 2=stereo detuned saw/brass/strings, 3=plucked/bass, 4=drum kit)
+  mut gm_mode : Int
+  mut fm_index : Double
+  mut vib_phase : Double
+  mut vib_inc : Double
+  mut vib_depth : Double
+  mut vib_delay : Int
+  mut hpf_z : Double
   // 5-stage AHDSR envelope (0=idle, 1=atk, 2=hold, 3=dec, 4=sus, 5=rel)
   mut env_stage : Int
   mut env : Double
@@ -149,6 +157,13 @@ fn empty_voice() -> Voice {
     noise_env: 0.0,
     noise_mul: 0.99,
     pitch_mul: 1.0,
+    gm_mode: 0,
+    fm_index: 0.0,
+    vib_phase: 0.0,
+    vib_inc: 0.0,
+    vib_depth: 0.0,
+    vib_delay: 0,
+    hpf_z: 0.0,
     env_stage: 0,
     env: 0.0,
     atk_inc: 0.01,
@@ -1010,9 +1025,15 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
 
   let vel_norm = rt_clamp(vel.to_double() / 127.0, 0.05, 1.0)
   let is_drum = ch == 9 || c.bank == 128
-  let fam = if is_drum { -1 } else { mujica_midi::gm_family_index(c.program) }
+  let prog = c.program
+  let fam = if is_drum { -1 } else { mujica_midi::gm_family_index(prog) }
 
   let mut freq = rt_midi_to_hz(pitch)
+  let mut gm_mode = 0
+  let mut fm_index = 0.0
+  let mut vib_hz = 0.0
+  let mut vib_depth = 0.0
+  let mut vib_delay_s = 0.25
   let mut atk_s = 0.004
   let mut dec_s = 2.4
   let mut sus_lvl = 0.16
@@ -1026,149 +1047,426 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
   let mut noise_tau = 0.025
   let mut pitch_mul = 1.0
   let mut lpf_hz = 1200.0 + vel_norm * 7800.0
+  let mut lpf_target_hz = lpf_hz
+  let mut zone_rev = 0.18
+  let mut drum_pan = 0.0
 
   if is_drum {
-    atk_s = 0.001
+    gm_mode = 4
+    atk_s = 0.0008
     sus_lvl = 0.001
     if pitch == 35 || pitch == 36 {
-      // Kick drum
-      freq = 148.0
-      pitch_mul = (-14.0 * self.inv_sr).exp()
-      dec_s = 0.24
-      rel_s = 0.14
-      h2 = 0.12
-      h3 = 0.0
-      noise_amt = 0.14
-      noise_tau = 0.012
-      lpf_hz = 480.0
-    } else if pitch == 38 || pitch == 40 {
-      // Snare drum
-      freq = 190.0
-      pitch_mul = (-4.0 * self.inv_sr).exp()
-      dec_s = 0.20
+      // Acoustic / Punchy Bass Drum (Kick)
+      fm_index = 0.0
+      freq = if pitch == 35 { 138.0 } else { 158.0 }
+      pitch_mul = (-15.5 * self.inv_sr).exp()
+      dec_s = 0.26
       rel_s = 0.14
       h2 = 0.18
-      h3 = 0.08
-      noise_amt = 0.72
-      noise_tau = 0.085
-      lpf_hz = 6500.0
-    } else if pitch == 42 || pitch == 44 || pitch == 46 {
-      // Hi-hat
-      freq = 5400.0
-      dec_s = if pitch == 46 { 0.35 } else { 0.065 }
-      rel_s = 0.06
-      h2 = 0.0
       h3 = 0.0
-      noise_amt = 0.85
-      noise_tau = dec_s * 0.7
-      lpf_hz = 14000.0
+      r2 = 1.5
+      harm_tau = 0.08
+      noise_amt = 0.18
+      noise_tau = 0.009
+      lpf_hz = 520.0 + vel_norm * 260.0
+      lpf_target_hz = 160.0
+      zone_rev = 0.04
+      drum_pan = 0.0
+    } else if pitch == 38 || pitch == 40 {
+      // Acoustic / Electric Snare
+      fm_index = 1.0
+      freq = if pitch == 38 { 192.0 } else { 215.0 }
+      pitch_mul = (-5.5 * self.inv_sr).exp()
+      dec_s = 0.22
+      rel_s = 0.14
+      r2 = 1.72
+      r3 = 2.85
+      h2 = 0.28
+      h3 = 0.12
+      harm_tau = 0.09
+      noise_amt = 0.88
+      noise_tau = 0.095
+      lpf_hz = 7500.0 + vel_norm * 4500.0
+      lpf_target_hz = 3800.0
+      zone_rev = 0.18
+      drum_pan = -0.05
+    } else if pitch == 37 || pitch == 39 {
+      // Side Stick / Hand Clap
+      fm_index = 1.0
+      freq = if pitch == 37 { 760.0 } else { 980.0 }
+      pitch_mul = (-8.0 * self.inv_sr).exp()
+      dec_s = if pitch == 37 { 0.055 } else { 0.16 }
+      rel_s = 0.06
+      r2 = 2.41
+      h2 = 0.35
+      h3 = 0.0
+      harm_tau = 0.03
+      noise_amt = if pitch == 37 { 0.32 } else { 0.92 }
+      noise_tau = if pitch == 37 { 0.015 } else { 0.065 }
+      lpf_hz = 6200.0
+      lpf_target_hz = 3200.0
+      zone_rev = 0.16
+      drum_pan = if pitch == 37 { -0.15 } else { 0.12 }
+    } else if pitch == 42 || pitch == 44 || pitch == 46 {
+      // Closed / Pedal / Open Hi-Hat (TR-808 6-ratio metallic oscillator cluster + HPF noise)
+      fm_index = 2.0
+      freq = 315.0
+      r2 = 1.447
+      r3 = 1.617
+      dec_s = if pitch == 46 { 0.42 } else if pitch == 44 { 0.11 } else { 0.068 }
+      rel_s = 0.07
+      h2 = 0.55
+      h3 = 0.55
+      harm_tau = dec_s * 0.8
+      noise_amt = 0.72
+      noise_tau = dec_s * 0.75
+      lpf_hz = 13500.0
+      lpf_target_hz = 9500.0
+      zone_rev = 0.12
+      drum_pan = -0.28
+    } else if pitch == 49 || pitch == 51 || pitch == 52 || pitch == 55 || pitch == 57 || pitch == 59 {
+      // Crash / Ride / Splash / China Cymbals
+      fm_index = 2.0
+      freq = if pitch == 51 || pitch == 59 { 395.0 } else { 285.0 }
+      r2 = 1.483
+      r3 = 1.719
+      dec_s = if pitch == 55 { 0.55 } else if pitch == 51 || pitch == 59 { 1.15 } else { 1.45 }
+      rel_s = 0.45
+      h2 = 0.65
+      h3 = 0.60
+      harm_tau = dec_s * 0.85
+      noise_amt = 0.68
+      noise_tau = dec_s * 0.70
+      lpf_hz = 12800.0
+      lpf_target_hz = 7200.0
+      zone_rev = 0.28
+      drum_pan = if pitch == 49 || pitch == 55 { -0.35 } else { 0.35 }
+    } else if pitch == 41 || pitch == 43 || pitch == 45 || pitch == 47 || pitch == 48 || pitch == 50 {
+      // Toms (Low Floor -> High Tom, natural stereo spread)
+      fm_index = 0.0
+      let tom_idx = if pitch == 41 { 0 } else if pitch == 43 { 1 } else if pitch == 45 { 2 } else if pitch == 47 { 3 } else if pitch == 48 { 4 } else { 5 }
+      freq = 92.0 + tom_idx.to_double() * 28.0
+      pitch_mul = (-7.5 * self.inv_sr).exp()
+      dec_s = 0.38 - tom_idx.to_double() * 0.03
+      rel_s = 0.18
+      r2 = 1.58
+      h2 = 0.24
+      h3 = 0.06
+      harm_tau = 0.14
+      noise_amt = 0.16
+      noise_tau = 0.015
+      lpf_hz = 1600.0 + tom_idx.to_double() * 350.0
+      lpf_target_hz = 650.0
+      zone_rev = 0.16
+      drum_pan = 0.32 - tom_idx.to_double() * 0.12
     } else {
-      // Toms / Cymbals / Percussion
-      freq = 220.0 + ((pitch - 36) % 24).to_double() * 24.0
-      pitch_mul = (-5.0 * self.inv_sr).exp()
-      dec_s = 0.28
-      rel_s = 0.16
-      h2 = 0.22
-      h3 = 0.10
-      noise_amt = 0.30
-      noise_tau = 0.05
-      lpf_hz = 5200.0
+      // Latin & Auxiliary Percussion (Tambourine, Cowbell, Congas, Bongos, Triangle, etc.)
+      fm_index = if pitch == 54 || pitch == 80 || pitch == 81 { 2.0 } else { 0.0 }
+      freq = if pitch == 56 { 540.0 } else if pitch == 80 || pitch == 81 { 1580.0 } else { 210.0 + ((pitch - 36) % 24).to_double() * 26.0 }
+      pitch_mul = if pitch == 56 || pitch >= 80 { 1.0 } else { (-6.0 * self.inv_sr).exp() }
+      dec_s = if pitch == 81 { 0.85 } else if pitch == 56 { 0.22 } else { 0.24 }
+      rel_s = 0.14
+      r2 = if pitch == 56 { 1.487 } else { 2.13 }
+      r3 = 3.24
+      h2 = 0.36
+      h3 = 0.18
+      harm_tau = 0.18
+      noise_amt = if pitch == 54 || pitch == 70 { 0.75 } else { 0.22 }
+      noise_tau = 0.055
+      lpf_hz = 5800.0
+      lpf_target_hz = 2800.0
+      zone_rev = 0.18
+      drum_pan = (((pitch * 7) % 11).to_double() - 5.0) * 0.07
     }
   } else if fam == 0 {
-    // Piano / Acoustic Grand: bright attack harmonics + warm decay
-    let p_bright = rt_clamp(1.0 - (pitch - 21).to_double() / 110.0, 0.35, 1.0)
-    atk_s = 0.003
-    dec_s = 1.6 + 2.4 * p_bright
-    sus_lvl = 0.04
-    rel_s = 0.28
-    h2 = 0.36 * vel_norm
-    h3 = 0.18 * vel_norm
-    harm_tau = 0.38
-    noise_amt = 0.05 * vel_norm // soft hammer thump
-    noise_tau = 0.010
-    lpf_hz = 900.0 + vel_norm * 8500.0
+    if prog == 4 || prog == 5 {
+      // Rhodes (GM 4) & Chorused DX7 (GM 5) Electric Piano: 2-Op FM Bell + Warm Stereo Tremolo
+      gm_mode = 1
+      atk_s = 0.0025
+      dec_s = if prog == 4 { 2.8 } else { 2.5 }
+      sus_lvl = 0.08
+      rel_s = 0.32
+      r2 = if prog == 4 { 1.0 } else { 14.0 }
+      r3 = if prog == 4 { 2.002 } else { 2.004 }
+      fm_index = (if prog == 4 { 1.35 } else { 1.15 }) * (0.45 + 0.75 * vel_norm)
+      h2 = 0.0
+      h3 = if prog == 4 { 0.22 } else { 0.28 }
+      harm_tau = if prog == 4 { 0.55 } else { 0.42 }
+      noise_amt = 0.03 * vel_norm
+      noise_tau = 0.008
+      lpf_hz = 2600.0 + vel_norm * 6400.0
+      lpf_target_hz = 1400.0 + vel_norm * 2200.0
+      vib_hz = if prog == 4 { 4.2 } else { 3.6 }
+      vib_depth = if prog == 4 { 0.16 } else { 0.12 } // stereo tremolo depth
+      vib_delay_s = 0.0
+      zone_rev = 0.20
+    } else if prog == 6 || prog == 7 {
+      // Harpsichord (GM 6) & Clavinet (GM 7): Bright Plucked FM/String
+      gm_mode = 3
+      atk_s = 0.002
+      dec_s = if prog == 6 { 1.6 } else { 0.95 }
+      sus_lvl = 0.05
+      rel_s = 0.18
+      r2 = 2.001
+      r3 = 3.002
+      fm_index = if prog == 6 { 0.25 } else { 0.45 }
+      h2 = 0.52
+      h3 = 0.35
+      harm_tau = 0.48
+      noise_amt = 0.08 * vel_norm
+      noise_tau = 0.009
+      lpf_hz = 5600.0 + vel_norm * 5800.0
+      lpf_target_hz = 2600.0
+      zone_rev = 0.22
+    } else {
+      // Piano fallback (when no .mpk piano bank is loaded)
+      let p_bright = rt_clamp(1.0 - (pitch - 21).to_double() / 110.0, 0.35, 1.0)
+      gm_mode = 0
+      atk_s = 0.003
+      dec_s = 1.6 + 2.4 * p_bright
+      sus_lvl = 0.04
+      rel_s = 0.28
+      h2 = 0.36 * vel_norm
+      h3 = 0.18 * vel_norm
+      harm_tau = 0.38
+      noise_amt = 0.05 * vel_norm
+      noise_tau = 0.010
+      lpf_hz = 900.0 + vel_norm * 8500.0
+      lpf_target_hz = 1200.0 + vel_norm * 2400.0
+      zone_rev = 0.24
+    }
   } else if fam == 1 {
-    // Chromatic Percussion / Bell
-    atk_s = 0.002
-    dec_s = 1.8
-    sus_lvl = 0.02
-    rel_s = 0.45
-    r2 = 2.756
-    r3 = 5.404
-    h2 = 0.42
-    h3 = 0.22
-    harm_tau = 0.80
-    lpf_hz = 11000.0
+    // Chromatic Percussion (Celesta, Glockenspiel, Music Box, Vibraphone, Marimba, Xylophone, Tubular Bells)
+    gm_mode = 1
+    let is_wood = prog == 12 || prog == 13
+    atk_s = 0.0015
+    dec_s = if is_wood { 0.55 } else if prog == 14 { 2.8 } else { 1.9 }
+    sus_lvl = 0.015
+    rel_s = if is_wood { 0.20 } else { 0.55 }
+    r2 = if is_wood { 3.98 } else if prog == 11 { 3.0 } else { 2.756 }
+    r3 = if is_wood { 9.2 } else { 5.404 }
+    fm_index = (if is_wood { 0.65 } else { 1.45 }) * (0.4 + 0.6 * vel_norm)
+    h2 = 0.38
+    h3 = 0.20
+    harm_tau = if is_wood { 0.14 } else { 0.65 }
+    noise_amt = 0.07 * vel_norm
+    noise_tau = 0.007
+    lpf_hz = if is_wood { 4200.0 + vel_norm * 3500.0 } else { 10500.0 }
+    lpf_target_hz = if is_wood { 1800.0 } else { 5200.0 }
+    if prog == 11 {
+      // Vibraphone motor tremolo
+      vib_hz = 5.4
+      vib_depth = 0.22
+      vib_delay_s = 0.05
+    }
+    zone_rev = 0.26
   } else if fam == 2 {
-    // Organ
-    atk_s = 0.012
-    dec_s = 0.40
-    sus_lvl = 0.85
-    rel_s = 0.12
+    // Organ / Accordion / Harmonica (Hammond drawbar harmonics + subtle rotary vibrato)
+    gm_mode = 0
+    atk_s = if prog >= 21 { 0.032 } else { 0.010 }
+    dec_s = 0.45
+    sus_lvl = 0.88
+    rel_s = if prog == 19 { 0.36 } else { 0.12 }
+    r2 = 2.0
+    r3 = if prog == 19 { 4.0 } else { 3.0 }
+    h2 = 0.56
+    h3 = 0.36
+    harm_tau = 12.0
+    noise_amt = if prog >= 21 { 0.04 } else { 0.02 }
+    noise_tau = 0.012
+    lpf_hz = if prog == 18 { 6800.0 } else { 4600.0 + vel_norm * 2200.0 }
+    lpf_target_hz = lpf_hz
+    vib_hz = if prog == 16 || prog == 17 { 5.8 } else { 4.6 }
+    vib_depth = if prog == 16 || prog == 17 { 0.004 } else { 0.002 }
+    vib_delay_s = 0.10
+    zone_rev = if prog == 19 { 0.42 } else { 0.22 }
+  } else if fam == 3 {
+    // Guitars (Nylon, Steel, Jazz, Clean, Muted, Overdrive, Distortion)
+    gm_mode = 3
+    let is_dist = prog == 29 || prog == 30
+    let is_muted = prog == 28
+    atk_s = 0.0025
+    dec_s = if is_muted { 0.18 } else if is_dist { 1.9 } else { 1.5 }
+    sus_lvl = if is_dist { 0.35 } else if is_muted { 0.02 } else { 0.06 }
+    rel_s = if is_muted { 0.08 } else { 0.24 }
+    r2 = 2.0015
+    r3 = 3.003
+    fm_index = if prog == 30 { 1.6 } else if prog == 29 { 0.95 } else if prog == 25 { 0.35 } else { 0.15 }
+    h2 = if prog == 24 { 0.36 } else { 0.48 }
+    h3 = if prog == 24 { 0.18 } else { 0.30 }
+    harm_tau = if is_dist { 1.1 } else { 0.34 }
+    noise_amt = 0.09 * vel_norm
+    noise_tau = 0.009
+    lpf_hz = if prog == 24 { 3600.0 + vel_norm * 3200.0 } else if is_dist { 4400.0 + vel_norm * 3400.0 } else { 4800.0 + vel_norm * 4200.0 }
+    lpf_target_hz = if is_dist { 2400.0 } else { 1200.0 + vel_norm * 1000.0 }
+    zone_rev = if is_dist { 0.18 } else { 0.20 }
+  } else if fam == 4 {
+    // Bass (Acoustic, Finger, Pick, Fretless, Slap, Synth Bass)
+    gm_mode = 3
+    let is_slap = prog == 36 || prog == 37
+    let is_synth_b = prog == 38 || prog == 39
+    atk_s = if is_slap || is_synth_b { 0.003 } else { 0.006 }
+    dec_s = if is_slap { 0.65 } else { 1.25 }
+    sus_lvl = if is_synth_b { 0.48 } else { 0.28 }
+    rel_s = 0.18
+    r2 = 2.0008
+    r3 = 3.0015
+    fm_index = if is_synth_b { 0.75 } else if is_slap { 0.55 } else { 0.20 }
+    h2 = 0.44
+    h3 = if is_slap || is_synth_b { 0.32 } else { 0.16 }
+    harm_tau = if is_slap { 0.16 } else { 0.30 }
+    noise_amt = if is_slap || prog == 34 { 0.08 * vel_norm } else { 0.03 * vel_norm }
+    noise_tau = 0.008
+    lpf_hz = if is_slap || is_synth_b { 2400.0 + vel_norm * 2600.0 } else { 1150.0 + vel_norm * 1750.0 }
+    lpf_target_hz = if is_synth_b { 620.0 } else { 480.0 + vel_norm * 400.0 }
+    zone_rev = 0.05
+  } else if fam == 5 || fam == 6 {
+    // Solo Strings (40-47) & Ensemble / Choir (48-55)
+    if prog == 45 || prog == 46 {
+      // Pizzicato Strings (45) / Orchestral Harp (46)
+      gm_mode = 3
+      atk_s = 0.003
+      dec_s = if prog == 45 { 0.45 } else { 2.0 }
+      sus_lvl = 0.03
+      rel_s = if prog == 45 { 0.16 } else { 0.45 }
+      fm_index = 0.10
+      h2 = 0.36
+      h3 = 0.16
+      harm_tau = 0.32
+      noise_amt = 0.06 * vel_norm
+      noise_tau = 0.009
+      lpf_hz = 3800.0 + vel_norm * 3200.0
+      lpf_target_hz = 1300.0
+      zone_rev = 0.32
+    } else {
+      // Bowed Strings / String Ensemble / Choir Aahs
+      gm_mode = 2
+      let is_ens = prog >= 48
+      atk_s = if prog == 49 || prog == 52 || prog == 53 { 0.18 } else if is_ens { 0.12 } else { 0.075 }
+      dec_s = 1.2
+      sus_lvl = 0.86
+      rel_s = if is_ens { 0.62 } else { 0.38 }
+      // Rich stereo detuned chorus ratios
+      r2 = if is_ens { 1.0052 } else { 1.0028 }
+      r3 = if is_ens { 0.9948 } else { 0.9972 }
+      fm_index = if prog == 52 || prog == 53 { 0.35 } else { 0.78 } // Choir warmer, strings richer saw
+      h2 = 0.48
+      h3 = 0.46
+      harm_tau = 5.0
+      noise_amt = 0.04 * vel_norm
+      noise_tau = 0.045
+      lpf_hz = (if prog == 52 || prog == 53 { 2400.0 } else { 3400.0 }) + vel_norm * 3600.0
+      lpf_target_hz = 2200.0 + vel_norm * 2000.0
+      vib_hz = if is_ens { 4.8 } else { 5.4 }
+      vib_depth = if is_ens { 0.0035 } else { 0.0055 }
+      vib_delay_s = 0.24
+      zone_rev = 0.38
+    }
+  } else if fam == 7 || fam == 8 {
+    // Brass (56-63) & Reed / Saxophone / Oboe / Clarinet (64-71)
+    gm_mode = 2
+    let is_brass = fam == 7
+    atk_s = if prog == 61 || prog == 62 { 0.055 } else if is_brass { 0.036 } else { 0.030 }
+    dec_s = 0.70
+    sus_lvl = 0.78
+    rel_s = 0.22
+    r2 = if prog == 61 || prog == 62 || prog == 63 { 1.0045 } else { 1.0020 }
+    r3 = if prog == 61 || prog == 62 || prog == 63 { 0.9955 } else { 2.001 }
+    fm_index = if is_brass { 0.90 } else { 0.68 }
+    h2 = 0.52
+    h3 = 0.34
+    harm_tau = 0.55
+    noise_amt = 0.05 * vel_norm
+    noise_tau = 0.025
+    lpf_hz = (if is_brass { 3600.0 } else { 3000.0 }) + vel_norm * 4800.0
+    lpf_target_hz = 1600.0 + vel_norm * 2200.0
+    vib_hz = 5.2
+    vib_depth = 0.0045
+    vib_delay_s = 0.28
+    zone_rev = 0.26
+  } else if fam == 9 {
+    // Pipe (Piccolo, Flute, Recorder, Pan Flute, Shakuhachi, Ocarina)
+    gm_mode = 0
+    atk_s = 0.042
+    dec_s = 0.65
+    sus_lvl = 0.80
+    rel_s = 0.22
     r2 = 2.0
     r3 = 3.0
-    h2 = 0.50
-    h3 = 0.32
-    harm_tau = 10.0
-    lpf_hz = 4800.0
-  } else if fam == 3 {
-    // Guitar / Plucked
+    h2 = 0.22
+    h3 = 0.08
+    harm_tau = 1.8
+    noise_amt = 0.11 * vel_norm // airy breath transient
+    noise_tau = 0.045
+    lpf_hz = 3800.0 + vel_norm * 3200.0
+    lpf_target_hz = 2800.0 + vel_norm * 1800.0
+    vib_hz = 5.3
+    vib_depth = 0.0055
+    vib_delay_s = 0.22
+    zone_rev = 0.30
+  } else if fam == 10 || fam == 11 || fam == 12 {
+    // Synth Lead (80-87), Synth Pad (88-95), Synth FX (96-103)
+    gm_mode = 2
+    let is_pad = fam == 11
+    let is_fx = fam == 12
+    atk_s = if is_pad { 0.22 } else if is_fx { 0.06 } else { 0.008 }
+    dec_s = if is_pad { 1.6 } else { 0.95 }
+    sus_lvl = if is_pad { 0.84 } else { 0.68 }
+    rel_s = if is_pad { 0.78 } else { 0.30 }
+    r2 = if is_pad { 1.0068 } else { 1.0042 }
+    r3 = if is_pad { 0.9932 } else { 0.9958 }
+    fm_index = if prog == 80 { 0.55 } else if is_pad { 0.70 } else { 0.95 }
+    h2 = 0.54
+    h3 = 0.52
+    harm_tau = if is_pad { 2.8 } else { 0.65 }
+    noise_amt = if is_fx { 0.08 } else { 0.0 }
+    noise_tau = 0.06
+    lpf_hz = (if is_pad { 3200.0 } else { 5200.0 }) + vel_norm * 5400.0
+    lpf_target_hz = if is_pad { 1600.0 + vel_norm * 1800.0 } else { 2200.0 + vel_norm * 2600.0 }
+    vib_hz = if is_pad { 3.8 } else { 5.5 }
+    vib_depth = if is_pad { 0.003 } else { 0.004 }
+    vib_delay_s = 0.25
+    zone_rev = if is_pad || is_fx { 0.42 } else { 0.24 }
+  } else if fam == 13 {
+    // Ethnic Plucked & Bowed (Sitar, Banjo, Shamisen, Koto, Kalimba, Bagpipe, Fiddle, Shanai)
+    gm_mode = 3
     atk_s = 0.003
-    dec_s = 1.4
-    sus_lvl = 0.04
-    rel_s = 0.22
-    h2 = 0.44
-    h3 = 0.26
-    harm_tau = 0.30
-    lpf_hz = 4200.0 + vel_norm * 4000.0
-  } else if fam == 4 {
-    // Bass
-    atk_s = 0.006
-    dec_s = 1.1
-    sus_lvl = 0.30
-    rel_s = 0.18
-    h2 = 0.38
-    h3 = 0.16
-    harm_tau = 0.28
-    lpf_hz = 1100.0 + vel_norm * 1800.0
-  } else if fam == 5 || fam == 6 || fam == 11 {
-    // Strings / Ensemble / Pad
-    atk_s = 0.11
-    dec_s = 1.0
-    sus_lvl = 0.82
-    rel_s = 0.55
-    r2 = 2.004
-    r3 = 3.007
-    h2 = 0.40
-    h3 = 0.24
-    harm_tau = 4.0
-    lpf_hz = 3600.0 + vel_norm * 3200.0
-  } else if fam == 7 || fam == 8 || fam == 9 {
-    // Brass / Reed / Pipe
-    atk_s = 0.045
-    dec_s = 0.65
-    sus_lvl = 0.72
-    rel_s = 0.22
-    h2 = 0.48
-    h3 = 0.28
-    harm_tau = 1.5
-    lpf_hz = 3000.0 + vel_norm * 4200.0
-  } else {
-    // Synth Lead / FX
-    atk_s = 0.008
-    dec_s = 0.9
-    sus_lvl = 0.60
-    rel_s = 0.28
+    dec_s = 1.2
+    sus_lvl = 0.08
+    rel_s = 0.26
     r2 = 2.003
-    r3 = 3.005
-    h2 = 0.45
-    h3 = 0.28
-    harm_tau = 1.2
-    lpf_hz = 4500.0 + vel_norm * 5500.0
+    r3 = 3.008
+    fm_index = 0.42
+    h2 = 0.46
+    h3 = 0.30
+    harm_tau = 0.36
+    noise_amt = 0.07 * vel_norm
+    noise_tau = 0.012
+    lpf_hz = 4600.0 + vel_norm * 3800.0
+    lpf_target_hz = 1800.0
+    zone_rev = 0.26
+  } else {
+    // Percussive & Sound Effects (112-127: Steel Drums, Woodblock, Taiko, Synth Drum, etc.)
+    gm_mode = 0
+    atk_s = 0.002
+    dec_s = 0.55
+    sus_lvl = 0.02
+    rel_s = 0.22
+    r2 = 2.15
+    r3 = 3.84
+    h2 = 0.42
+    h3 = 0.22
+    harm_tau = 0.22
+    noise_amt = 0.20 * vel_norm
+    noise_tau = 0.03
+    pitch_mul = if prog == 116 || prog == 117 || prog == 118 { (-6.0 * self.inv_sr).exp() } else { 1.0 }
+    lpf_hz = 4800.0 + vel_norm * 3600.0
+    lpf_target_hz = 2200.0
+    zone_rev = 0.22
   }
 
   let pitch_scale = if is_drum {
-    0.85
+    0.92
   } else {
     rt_clamp(1.08 - (pitch - 21).to_double() / 120.0, 0.45, 1.08)
   }
@@ -1178,9 +1476,10 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
   let dec_samples = rt_max(dec_s * self.sample_rate, 16.0)
   let rel_samples = rt_max(rel_s * self.sample_rate, 48.0)
 
-  let is_piano_gm = !is_drum && fam == 0
+  let is_piano_gm = !is_drum && fam == 0 && prog <= 3
   let rel_mul = (-6.907755278982137 / rel_samples).exp()
-  let lpf_alpha = rt_clamp(1.0 - (-rt_two_pi * lpf_hz * self.inv_sr).exp(), 0.005, 1.0)
+  let lpf_alpha = rt_clamp(1.0 - (-rt_two_pi * lpf_hz * self.inv_sr).exp(), 0.005, 0.99)
+  let lpf_target = rt_clamp(1.0 - (-rt_two_pi * lpf_target_hz * self.inv_sr).exp(), 0.005, 0.99)
 
   v.active = true
   v.source_kind = 0
@@ -1209,6 +1508,13 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
   v.noise_env = if noise_amt > 0.0 { 1.0 } else { 0.0 }
   v.noise_mul = (-self.inv_sr / noise_tau).exp()
   v.pitch_mul = pitch_mul
+  v.gm_mode = gm_mode
+  v.fm_index = fm_index
+  v.vib_phase = 0.0
+  v.vib_inc = vib_hz * tbl_step
+  v.vib_depth = vib_depth
+  v.vib_delay = (vib_delay_s * self.sample_rate).to_int()
+  v.hpf_z = 0.0
 
   v.env_stage = 1
   v.env = 0.0
@@ -1222,18 +1528,18 @@ fn RealtimeSynth::trigger_gm_fallback(self : RealtimeSynth, ch : Int, pitch : In
   v.lpf_z = 0.0
   v.lpf_zr = 0.0
   v.lpf_alpha = lpf_alpha
-  v.lpf_target = lpf_alpha
+  v.lpf_target = lpf_target
   v.lpf_rel_alpha = rt_clamp(1.0 - (-rt_two_pi * 1100.0 * self.inv_sr).exp(), 0.01, 0.45)
-  v.lpf_env_mul = 1.0
+  v.lpf_env_mul = (-self.inv_sr / rt_max(harm_tau, 0.05)).exp()
   v.drive_env = 0.0
   v.drive_mul = 1.0
-  v.base_gain = 0.30 * vel_norm * vel_norm * pitch_scale
+  v.base_gain = (if is_drum { 0.42 } else if gm_mode == 2 { 0.24 } else { 0.31 }) * vel_norm * vel_norm * pitch_scale
   v.zone_pan = if is_drum {
-    0.0
+    drum_pan
   } else {
-    rt_clamp(((pitch - 60).to_double() / 44.0) * 0.48, -0.48, 0.48)
+    rt_clamp(((pitch - 60).to_double() / 44.0) * 0.42, -0.42, 0.42)
   }
-  v.zone_rev = 0.0
+  v.zone_rev = zone_rev
   self.update_voice_mix(v)
   if is_piano_gm {
     self.mechanics.trigger_hammer(pitch, vel_norm)
@@ -1994,7 +2300,7 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
           }
         }
       } else {
-        // GM Wavetable Fallback Voice (zero trig calls per sample)
+        // Pro GM Native Synthesizer Voice (5-mode zero-trig DSP: additive / 2-op FM / stereo detuned saw / plucked & bass / drum kit)
         let mut ph1 = v.ph1
         let mut ph2 = v.ph2
         let mut ph3 = v.ph3
@@ -2009,11 +2315,20 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
         let noise_amt = v.noise_amt
         let mut noise_env = v.noise_env
         let noise_mul = v.noise_mul
+        let gm_mode = v.gm_mode
+        let fm_index = v.fm_index
+        let mut vib_phase = v.vib_phase
+        let vib_inc = v.vib_inc
+        let vib_depth = v.vib_depth
+        let mut vib_delay = v.vib_delay
+        let mut hpf_z = v.hpf_z
         let atk_inc = v.atk_inc
         let dec_mul = v.dec_mul
         let sus_lvl = v.sus_level
         let rel_mul = v.rel_mul
-        let lpf_alpha = v.lpf_alpha
+        let mut lpf_alpha = v.lpf_alpha
+        let lpf_target = v.lpf_target
+        let lpf_env_mul = v.lpf_env_mul
         let gl = v.gain_l
         let gr = v.gain_r
         let rsend = v.rev_send
@@ -2021,6 +2336,7 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
         let mut stage = v.env_stage
         let mut env = v.env
         let mut lpf_z = v.lpf_z
+        let mut lpf_zr = v.lpf_zr
         let mut rng = self.rng_state
         let mut alive = true
 
@@ -2046,25 +2362,120 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
             }
           }
 
+          // Delayed vibrato / stereo tremolo LFO (zero trig: sine_tbl lookup)
+          let mut vib_val = 0.0
+          if vib_depth > 0.0 {
+            if vib_delay > 0 {
+              vib_delay -= 1
+            } else {
+              let vi_idx = vib_phase.floor().to_int() & sine_tbl_mask
+              vib_val = sine_tbl[vi_idx] * vib_depth
+              vib_phase = vib_phase + vib_inc
+              if vib_phase >= 2048.0 { vib_phase = vib_phase - 2048.0 }
+            }
+          }
+
           let i1 = ph1.floor().to_int() & sine_tbl_mask
           let i2 = ph2.floor().to_int() & sine_tbl_mask
           let i3 = ph3.floor().to_int() & sine_tbl_mask
-          let mut raw_sig = sine_tbl[i1] +
-            h2_amt * harm_env * sine_tbl[i2] +
-            h3_amt * harm_env * harm_env * sine_tbl[i3]
+
+          let mut raw_l = 0.0
+          let mut raw_r = 0.0
+
+          if gm_mode == 1 {
+            // Mode 1: 2-Op FM Electric Piano / Bell / Vibraphone + Stereo Tremolo
+            let mod_s = sine_tbl[i2] * fm_index * harm_env
+            let car_idx = (ph1 + mod_s * 326.0).floor().to_int() & sine_tbl_mask
+            let base = sine_tbl[car_idx] + h3_amt * harm_env * sine_tbl[i3]
+            raw_l = base * (1.0 + vib_val)
+            raw_r = base * (1.0 - vib_val)
+          } else if gm_mode == 2 {
+            // Mode 2: Stereo Detuned Multi-Saw Ensemble (Strings / Choir / Brass / Synth Lead & Pad)
+            let saw1 = (ph1 * 0.0009765625) - 1.0
+            let saw2 = (ph2 * 0.0009765625) - 1.0
+            let saw3 = (ph3 * 0.0009765625) - 1.0
+            let sin1 = sine_tbl[i1]
+            let s_mix = fm_index
+            let w_mix = 1.0 - s_mix
+            let c1 = saw1 * s_mix + sin1 * w_mix
+            let c2 = saw2 * s_mix + sine_tbl[i2] * w_mix
+            let c3 = saw3 * s_mix + sine_tbl[i3] * w_mix
+            raw_l = (c1 * 0.56 + c2 * h2_amt + c3 * (h3_amt * 0.45)) * 0.85
+            raw_r = (c1 * 0.56 + c3 * h3_amt + c2 * (h2_amt * 0.45)) * 0.85
+          } else if gm_mode == 3 {
+            // Mode 3: Plucked String & Bass (Guitar / Bass / Harpsichord / Harp / Ethnic)
+            let saw1 = (ph1 * 0.0009765625) - 1.0
+            let sin1 = sine_tbl[i1]
+            let bright_w = 0.25 + 0.65 * harm_env
+            let mut sig_p = sin1 * (1.0 - bright_w * 0.55) +
+              saw1 * (bright_w * 0.55) +
+              h2_amt * harm_env * sine_tbl[i2] +
+              h3_amt * harm_env * harm_env * sine_tbl[i3]
+            if fm_index > 0.05 {
+              // Warm tube overdrive / guitar saturation (soft clip)
+              let drv = 1.0 + fm_index * 2.2
+              let x = sig_p * drv
+              sig_p = x / (1.0 + x.abs() * 0.65)
+            }
+            raw_l = sig_p
+            raw_r = sig_p
+          } else if gm_mode == 4 {
+            // Mode 4: Pro Drum Kit (Kick / Snare / 808 Metallic Hats & Cymbals / Toms)
+            let mut d_sig = 0.0
+            if fm_index >= 1.5 {
+              // TR-808 6-ratio metallic square cluster for Hi-Hat / Crash / Ride
+              let sq1 = if ph1 < 1024.0 { 1.0 } else { -1.0 }
+              let sq2 = if ph2 < 1024.0 { 1.0 } else { -1.0 }
+              let sq3 = if ph3 < 1024.0 { 1.0 } else { -1.0 }
+              let m_raw = (sq1 + sq2 * h2_amt + sq3 * h3_amt) * 0.34
+              // High-pass filter the metallic cluster so it shimmers crisply
+              let hp = m_raw - hpf_z
+              hpf_z = hpf_z + 0.42 * (m_raw - hpf_z)
+              d_sig = hp * 0.85
+            } else {
+              // Tuned membrane body (Kick / Snare / Toms) with subtle low-end warmth
+              let body = sine_tbl[i1] + h2_amt * harm_env * sine_tbl[i2] + h3_amt * harm_env * sine_tbl[i3]
+              d_sig = if fm_index < 0.5 {
+                let x = body * 1.25
+                x / (1.0 + x.abs() * 0.30)
+              } else {
+                body * 0.85
+              }
+            }
+            raw_l = d_sig
+            raw_r = d_sig
+          } else {
+            // Mode 0: Rich Harmonic Additive (Organ / Flute / Pipe / Percussion)
+            let base = sine_tbl[i1] +
+              h2_amt * harm_env * sine_tbl[i2] +
+              h3_amt * harm_env * harm_env * sine_tbl[i3]
+            raw_l = base
+            raw_r = base
+          }
 
           if noise_amt > 0.0 && noise_env > 0.001 {
-            // Fast LCG white noise for hammer click / drums
+            // Fast LCG white noise (high-pass filtered for crisp snare wires / hats / breath)
             rng = (rng * 1664525 + 1013904223) & 0x7FFFFFFF
-            let nz = (rng.to_double() / 1073741824.0) - 1.0
-            raw_sig = raw_sig + nz * noise_amt * noise_env
+            let nz_raw = (rng.to_double() / 1073741824.0) - 1.0
+            let nz = if gm_mode == 4 && fm_index >= 0.5 {
+              let hp = nz_raw - hpf_z
+              hpf_z = hpf_z + 0.35 * (nz_raw - hpf_z)
+              hp
+            } else {
+              nz_raw
+            }
+            let n_add = nz * noise_amt * noise_env
+            raw_l = raw_l + n_add
+            raw_r = raw_r + n_add
             noise_env = noise_env * noise_mul
           }
 
-          lpf_z = lpf_z + lpf_alpha * (raw_sig - lpf_z)
-          let sig = lpf_z * env
-          let sl = sig * gl
-          let sr_s = sig * gr
+          // Dynamic LPF sweep (tracks harm_env from bright attack down to warm sustain)
+          lpf_alpha = lpf_target + (lpf_alpha - lpf_target) * lpf_env_mul
+          lpf_z = lpf_z + lpf_alpha * (raw_l - lpf_z)
+          lpf_zr = lpf_zr + lpf_alpha * (raw_r - lpf_zr)
+          let sl = lpf_z * env * gl
+          let sr_s = lpf_zr * env * gr
           if v.is_piano {
             piano_l[f] = piano_l[f] + sl
             piano_r[f] = piano_r[f] + sr_s
@@ -2075,11 +2486,12 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
           rev_l[f] = rev_l[f] + sl * rsend
           rev_r[f] = rev_r[f] + sr_s * rsend
 
-          ph1 = ph1 + inc1
+          let vib_mul = if gm_mode != 1 && vib_val != 0.0 { 1.0 + vib_val } else { 1.0 }
+          ph1 = ph1 + inc1 * vib_mul
           if ph1 >= 2048.0 { ph1 = ph1 - 2048.0 }
-          ph2 = ph2 + inc2
+          ph2 = ph2 + inc2 * vib_mul
           if ph2 >= 2048.0 { ph2 = ph2 - 2048.0 }
-          ph3 = ph3 + inc3
+          ph3 = ph3 + inc3 * vib_mul
           if ph3 >= 2048.0 { ph3 = ph3 - 2048.0 }
 
           if pitch_mul != 1.0 {
@@ -2100,9 +2512,14 @@ pub fn RealtimeSynth::render(self : RealtimeSynth, raw_frames : Int) -> Int {
         v.inc3 = inc3
         v.harm_env = harm_env
         v.noise_env = noise_env
+        v.vib_phase = vib_phase
+        v.vib_delay = vib_delay
+        v.hpf_z = hpf_z
+        v.lpf_alpha = lpf_alpha
         v.env_stage = stage
         v.env = env
         v.lpf_z = lpf_z
+        v.lpf_zr = lpf_zr
         if !alive {
           v.active = false
           v.env_stage = 0
